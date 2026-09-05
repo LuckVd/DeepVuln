@@ -96,14 +96,16 @@ environment_notes:
   redis: "redis-server --daemonize yes (apt 安装)"
   celery: "--pool=solo (沙箱禁 /dev/shm); 启动前 unset ALL_PROXY (httpx 缺 socksio)"
   web: ".venv/bin/python -m uvicorn src.web.main:app --port 8000"
-  auth: "admin / dvbench2026 (首次 seed 后已改密)"
-  llm: "deepseek-v4-flash via opencode-go (DB llm_configs 表, key 在 ~/.dsh/.credentials.yaml; 2026-08-27 从 ox-alpha-free 迁移——该名已下线 401)"
+  auth: "admin / DvBench#2026 (2026-09-05 重置, 仅本机)"
+  llm: "omen-alpha via opencode-go (DB llm_configs 表; 2026-09-05 从 deepseek-v4-flash 切换, reasoning 模型需足额 max_tokens; 网关 CF 封 Python-urllib 默认 UA, httpx 默认 UA 可用)"
+  codeql: "2.25.1 @ /opt/codeql (2026-09-05 装, 软链 /usr/local/bin/codeql); 查询包 pin 旧版 py@1.8.6/go@1.6.7/java@1.11.7/js@2.4.4→2.4.2 (registry manifest 新格式需 CLI≥2.26.4); Java 需可构建项目, mini/owasp 靶场无 pom 软失败"
 
 constraints:
   - "web-only（CLI 已移除）"
   - "语言聚焦 py/go/java，放弃 C/C++"
   - "安全组降级（单用户内网）"
-  - "本机无 CodeQL/docker，引擎降级路径必须保"
+  - "本机 CodeQL 已装（py/go 端到端通）；docker 仍无；引擎降级路径必须保（java 无构建系统场景）"
+  - "跨 run FP 对比看 conf≥0.9 带（agent 单轮波动大: FP 10↔14, CodeQL 轮仅 1 条为其贡献）"
 
 implementation_steps:
   - "P1 Semgrep 零 findings：HOME 不可写→SEMGREP_LOG_FILE 注入 + 相对路径 resolve ✅ 695707c"

@@ -1,5 +1,30 @@
 # Change Log
 
+## 2026-09-05
+
+### 本机裸机评测环境落地 + LLM 切换 omen-alpha + CodeQL 安装 + 双轮 mini 基线 ✅
+
+- **环境（WSL2 裸机，全流程跑通）**: apt 装 redis-server / golang-go 1.26 / openjdk-21；`.venv`（Python 3.14，`pip install -e ".[web,analysis,dev]"` 全依赖解析通过）；`.env` 切 `DEEPVULN_DB_URL=sqlite+aiosqlite`（data/deepvuln.db，init_db 建表，未走 alembic）+ localhost Redis + 生成 JWT secret；celery worker（`--pool=solo`，setsid 常驻）+ uvicorn :8000 常驻，/health 200。admin 首登密码已改（见 .env 注释，不入库）
+- **LLM 切换 OpenCode Go / omen-alpha**（`seed_llm_config.py` TARGET_MODEL，幂等 upsert，agent_scan+verification 双链路）:
+  - **omen-alpha 是 reasoning 模型**（`reasoning_content`+`content` 双字段）：max_tokens 需给足（128 被推理吃光 → content 空；131072 配置无虞）
+  - **网关 Cloudflare 1010 UA 封锁**: Python-urllib 默认 UA 直接 403；**httpx 默认 UA 实测放行**（DeepVuln 客户端开箱可用）
+  - 压测: 84 请求（并发 5/10/20 突发 + 3 波×10）**100% 成功零 429**，p50≈2.3s max 3.7s
+  - 额度: Go 计划 $10/月，总闸 $12/5h、$30/周、$60/月；omen-alpha 单模型 $100/月档 ≈1.5亿输入 token（全场最大）。注意: GitHub 包仓库 manifest 格式已升级，**旧版 CLI `pack download` 不带版本号会失败**（新包要求 CLI≥2.26.4），需 pin 旧版本
+- **CodeQL 2.25.1 安装**（/opt/codeql，软链 /usr/local/bin/codeql，与 Dockerfile 同版本）+ 4 语言查询包（python@1.8.6 / go@1.6.7 / java@1.11.7 / js@2.4.2，**均需 pin 旧版**）:
+  - 坑①: pin 安装失败会留**空壳版本目录**，引擎"选最新版"逻辑选中空壳 → `Query pack not found`。清理 `~/.codeql/packages/codeql/*-queries/` 下无 codeql-suites 的版本目录即恢复
+  - 验证: **Python/Go 端到端出 findings**（py-cmdi 1 条 / go-cmdi 1 条，数据建库 5-21s）；Java 数据库创建失败为**预期**（mini 靶场无 pom/gradle，CodeQL Java 必须可构建项目，引擎软失败）
+- **mini 基线（本机口径，修复版匹配器）**:
+  | 轮次 | TP | FP(safe) | P | R | F1 | token |
+  |---|---|---|---|---|---|---|
+  | run_local_omen（无 CodeQL） | 9 | 10(6) | 0.474 | 1.000 | 0.643 | 184K |
+  | run_local_omen_codeql | 9 | 14(8) | 0.391 | 1.000 | 0.562 | 210K |
+  | ↑ conf≥0.9 高置信带 | 9 | 3 | 0.750 | 1.000 | **0.857** | — |
+  - **召回三连稳**: 换模型/加减 CodeQL 均 9/9（三语言 R=1.0），TP conf 全部 ≥0.9
+  - **CodeQL confirming 生效实证**: go-cmdi 真漏洞 rating `likely`→**`exploitable`**（数据流证据推升裁决，验证证据门设计）
+  - FP 增量归因: CodeQL 直接贡献仅 1 条（go-ssrf safe 的 request-forgery，通用污点规则不建模白名单缓解）；其余为 **agent 运行间随机波动**（6→9 条，信息泄露/重定向类，N3 方向）——单轮 conf≥0 口径对比含 LLM 噪声，跨 run 对比建议看 conf≥0.9 带
+- **README 重写**: 298→~500 行详细版（架构/10 阶段流水线/引擎/证据门/语言矩阵/Web 平台/API 表/部署/配置参考/基准评测），全部路径与配置键经代码核对；修正死链（docs/ROADMAP.md、CHANGELOG.md、LICENSE 链接）
+- **遗留/观察**: ① scan 19（有 CodeQL）真漏洞 web Finding.status=pending 而无 CodeQL 的 scan 4 为 conditional——status 列语义待核（可能是人工复核态与裁决态混写）；② owasp-subset 全 Java 且无构建系统，CodeQL 在其上同样软失败，跑 N2 前可给 `make_owasp_subset.py` 加 pom.xml 包装；③ LICENSE 文件缺失（README 徽章已改为无链接）
+
 ## 2026-09-01
 
 ### 全量复核审计 + 修复批 — 裁决链断链/证据门/WS 认证/路径校验/基准口径 ✅

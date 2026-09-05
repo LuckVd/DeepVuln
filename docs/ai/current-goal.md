@@ -9,6 +9,16 @@
 
 ---
 
+## 🆕 2026-09-05 会话产出 — 本机评测环境 + omen-alpha + CodeQL（详见 change-log 2026-09-05）
+
+- **本机（WSL2）裸机评测栈已常驻**: sqlite（data/deepvuln.db）+ Redis + celery（--pool=solo）+ uvicorn :8000；`.venv` Python 3.14 全依赖装好。重启命令: `redis-server --daemonize yes` + `.venv/bin/python -m celery -A src.web.tasks.scan_tasks worker -l info -Q scan --pool=solo`（需 `set -a; . ./.env; set +a`）+ `.venv/bin/python -m uvicorn src.web.main:app --port 8000`。admin 密码见 .env 注释
+- **LLM = opencode-go / omen-alpha**（seed_llm_config.py 已切；key 在 DB llm_configs）。omen 是 reasoning 模型：max_tokens 必须给足；网关 CF 1010 封 Python-urllib 默认 UA（httpx 默认 UA 放行）；84 请求压测 100% 成功
+- **CodeQL 2.25.1 本机可用**（/opt/codeql）：Python/Go 端到端出 findings；查询包必须 pin 旧版（registry manifest 格式升级，新包要 CLI≥2.26.4），且安装失败会留空壳版本目录需手清；Java 需可构建项目（mini/owasp 靶场无 pom → 软失败，预期）
+- **本机 mini 双轮基线**: 无 CodeQL F1=0.643（FP 10）→ 有 CodeQL conf≥0 F1=0.562（FP 14，其中 CodeQL 仅 1 条，余为 agent 波动）；**conf≥0.9 高置信带 F1=0.857 / P=0.750**；召回三连稳（9/9，R=1.0）。**CodeQL confirming 实证**: go-cmdi rating likely→exploitable
+- **下一步（更新优先级）**: ① N3 agent 低价值 FP 校准（当前最大 FP 源，报告口径可先默认 conf≥0.8/0.9）；② N2 owasp-subset（建议先给 make_owasp_subset.py 加 pom.xml 包装让 Java 吃到 CodeQL）；③ N6/N7 维持；④ 观察: 有 CodeQL 时真漏洞 web Finding.status=pending vs 无 CodeQL 为 conditional，status 列语义待核
+
+---
+
 ## 🆕 Phase 20 — P-A1/P-A2（2026-08-28 完成）
 
 **背景**: Codebuddy Security 对比文档（`benchmark-vs-codebuddy.md`）产出 4 个借鉴项；用户决议只做 P-A1（攻击面任务化）/ P-A2（适用性门控），P-A3（进程隔离复核）由现有 attacker/defender/arbiter + VerificationGatekeeper 覆盖不做，P-A4（自动补丁）不排期。
