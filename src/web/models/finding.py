@@ -20,7 +20,7 @@ class Finding(Base):
     phase_id: Mapped[Optional[int]] = mapped_column(ForeignKey("scan_phases.id", ondelete="CASCADE"), nullable=True)
 
     # Vulnerability info
-    vuln_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    vuln_type: Mapped[str] = mapped_column(String(255), nullable=False)
     severity: Mapped[str] = mapped_column(String(20), nullable=False)
     confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
