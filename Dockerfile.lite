@@ -32,18 +32,27 @@ COPY pyproject.toml uv.lock* ./
 # 安装 uv 和 Python 依赖
 # `--extra web` is required: the project is web-only since the CLI was removed
 # (audit B2) — without fastapi/uvicorn/celery no container can start.
-RUN pip install uv && uv venv /app/.venv && uv sync --extra web
+RUN pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple \
+    && pip config set global.trusted-host pypi.tuna.tsinghua.edu.cn \
+    && pip install uv \
+    && UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple uv venv /app/.venv \
+    && UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple uv sync --extra web
 
 # 设置环境变量
 ENV PATH="/app/.venv/bin:${PATH}"
 ENV VIRTUAL_ENV="/app/.venv"
 ENV PYTHONPATH="/app"
 
-# 安装 Semgrep（使用 uv）
-RUN uv pip install semgrep
-
-# 复制项目代码
+# 复制项目代码（-e 可编辑安装需要源码在场）
 COPY . .
+
+# 安装 uv 和 Python 依赖（从 pyproject 解析，含 web 运行时依赖）
+RUN pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple \
+    && pip config set global.trusted-host pypi.tuna.tsinghua.edu.cn \
+    && pip install uv \
+    && uv venv /app/.venv \
+    && UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+       uv pip install --python /app/.venv/bin/python -e ".[analysis,web]" semgrep
 
 # 创建非 root 用户和运行时目录
 RUN useradd -m -s /bin/bash deepvuln \
