@@ -133,8 +133,11 @@ class TestOpenAIClientInit:
         client = OpenAIClient(api_key="test-key")
         assert client.is_available is True
 
-    def test_is_available_without_key(self):
+    def test_is_available_without_key(self, monkeypatch):
         """Test is_available returns False without API key."""
+        # isolate from ambient env (e.g. a sourced .env sets these)
+        for var in ("OPENAI_API_KEY", "LLM_API_KEY", "AZURE_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
         client = OpenAIClient(api_key=None)
         assert client.is_available is False
 
@@ -147,8 +150,12 @@ class TestOpenAIClientAPI:
         """Create a client for testing."""
         return OpenAIClient(api_key="test-key")
 
-    def test_get_chat_url(self, client):
+    def test_get_chat_url(self, monkeypatch):
         """Test chat URL generation."""
+        # base_url is captured at construction — clear ambient env first
+        monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+        monkeypatch.delenv("LLM_BASE_URL", raising=False)
+        client = OpenAIClient(api_key="test-key")
         url = client._get_chat_url()
         assert url == "https://api.openai.com/v1/chat/completions"
 

@@ -76,7 +76,8 @@ class ProgressCallback(Protocol):
         ...
 
     async def on_engine_complete(
-        self, engine_name: str, findings_count: int, duration_seconds: float = 0
+        self, engine_name: str, findings_count: int, duration_seconds: float = 0,
+        files_analyzed: int = 0,
     ) -> None:
         """Called when an analysis engine completes."""
         ...
@@ -192,6 +193,7 @@ class ProgressBroadcaster:
         # Counters used to derive internal progress for specific phases
         self._engines_started: int = 0
         self._engines_completed: int = 0
+        self._analyzed_files_total: int = 0
         self._adversarial_findings_total: int = 0
         self._adversarial_findings_done: int = 0
 
@@ -451,13 +453,17 @@ class ProgressBroadcaster:
         logger.debug(f"Engine '{engine_name}' started for scan {self.scan_id}")
 
     async def on_engine_complete(
-        self, engine_name: str, findings_count: int, duration_seconds: float = 0
+        self, engine_name: str, findings_count: int, duration_seconds: float = 0,
+        files_analyzed: int = 0,
     ) -> None:
         """Handle engine complete event.
 
         Updates real-time statistics including findings count and tokens used.
+        ``files_analyzed`` feeds the scan row's ``analyzed_files`` counter so
+        REST progress polling reflects work done mid-phase (WS always did).
         """
         self._engines_completed += 1
+        self._analyzed_files_total += max(0, files_analyzed)
         # Update engine_execution internal progress
         if self._engines_started > 0:
             self._phase_internal_progress["engine_execution"] = (
@@ -467,9 +473,12 @@ class ProgressBroadcaster:
         # Get all stats in a single DB session (consolidated from 3 queries to 1 session)
         stats = await self._get_engine_complete_stats()
 
-        # Real-time update of scan statistics
+        # Real-time update of scan statistics — progress_percent included so
+        # REST polling sees mid-phase movement, not just WS clients.
         await self._update_scan(
             {
+                "progress_percent": self._calculate_progress(),
+                "analyzed_files": self._analyzed_files_total,
                 "findings_count": stats["total_findings"],
                 "tokens_used": stats["tokens_used"],
                 "critical_count": stats["critical"],
@@ -509,6 +518,18 @@ class ProgressBroadcaster:
 
     async def on_engine_failed(self, engine_name: str, error: str) -> None:
         """Handle engine failure event."""
+        # A failed engine still "settles" its slot: internal phase progress
+        # must advance (and reach the scan row) or REST polling freezes at
+        # the phase base percentage when an engine dies mid-phase.
+        self._engines_completed += 1
+        if self._engines_started > 0:
+            self._phase_internal_progress["engine_execution"] = (
+                self._engines_completed / self._engines_started
+            )
+        await self._update_scan(
+            {"progress_percent": self._calculate_progress()}
+        )
+
         # Create event in database
         await self._create_event(
             event_type="engine_failed",
@@ -897,7 +918,9 @@ class ProgressBroadcaster:
             elif phase == self.current_phase:
                 # Use fine-grained internal progress if available,
                 # otherwise fall back to a conservative 10%
-                internal = self._phase_internal_progress.get(phase, 0.1)
+                internal = min(
+                    1.0, self._phase_internal_progress.get(phase, 0.1)
+                )
                 completed_weight += self.phase_weights.get(phase, 0) * internal
                 break
 
@@ -985,7 +1008,8 @@ class DefaultProgressCallback:
         logger.info(f"Scan {self.scan_id}: Engine '{engine_name}' started")
 
     async def on_engine_complete(
-        self, engine_name: str, findings_count: int, duration_seconds: float = 0
+        self, engine_name: str, findings_count: int, duration_seconds: float = 0,
+        files_analyzed: int = 0,
     ) -> None:
         logger.info(
             f"Scan {self.scan_id}: Engine '{engine_name}' completed - "

@@ -62,13 +62,11 @@ class TestIncrementalScanContext:
         """Test creating an IncrementalScanContext."""
         context = IncrementalScanContext(
             scan_id=1,
-            project_id=100,
             base_ref="HEAD~1",
             head_ref="HEAD",
             source_path=Path("/tmp/project"),
         )
         assert context.scan_id == 1
-        assert context.project_id == 100
         assert context.base_ref == "HEAD~1"
         assert context.head_ref == "HEAD"
         assert len(context.changed_files) == 0
@@ -78,7 +76,6 @@ class TestIncrementalScanContext:
         """Test converting context to dictionary."""
         context = IncrementalScanContext(
             scan_id=1,
-            project_id=100,
             base_ref="main",
             head_ref="feature",
             source_path=Path("/tmp/project"),
@@ -320,7 +317,7 @@ class TestFileHashUtils:
 class TestIncrementalScanService:
     """Test incremental scan service."""
 
-    @patch("src.web.services.incremental_scan.AsyncSessionLocal")
+    @patch("src.web.services.incremental_scan.get_session_local")
     @patch.object(GitUtils, "is_git_repository")
     @patch.object(GitUtils, "get_changed_files")
     @pytest.mark.asyncio
@@ -338,7 +335,7 @@ class TestIncrementalScanService:
             FileChange(path="deleted.py", change_type="deleted"),
         ]
 
-        service = IncrementalScanService(scan_id=1, project_id=100)
+        service = IncrementalScanService(scan_id=1)
         context = await service.analyze_incremental_changes(
             source_path=Path("/tmp/repo"),
             base_ref="main",
@@ -361,7 +358,7 @@ class TestIncrementalScanService:
         """Test analyzing changes when path is not a Git repository."""
         mock_is_repo.return_value = False
 
-        service = IncrementalScanService(scan_id=1, project_id=100)
+        service = IncrementalScanService(scan_id=1)
 
         with pytest.raises(ValueError, match="Not a Git repository"):
             await service.analyze_incremental_changes(
@@ -387,7 +384,7 @@ class TestIncrementalScanService:
             FileChange(path="README.md", change_type="added"),
         ]
 
-        service = IncrementalScanService(scan_id=1, project_id=100)
+        service = IncrementalScanService(scan_id=1)
         context = await service.analyze_incremental_changes(
             source_path=Path("/tmp/repo"),
             base_ref="main",
@@ -412,7 +409,6 @@ class TestIncrementalScanService:
 
         context = IncrementalScanContext(
             scan_id=1,
-            project_id=100,
             base_ref="main",
             head_ref="feature",
             source_path=Path("/tmp/repo"),
@@ -425,11 +421,11 @@ class TestIncrementalScanService:
         mock_db.execute = AsyncMock()
         mock_db.commit = AsyncMock()
 
-        service = IncrementalScanService(scan_id=1, project_id=100)
+        service = IncrementalScanService(scan_id=1)
         await service.update_scan_with_incremental_stats(mock_db, context)
 
-        mock_db.execute.assert_called_once()
-        mock_db.commit.assert_called_once()
+        mock_db.execute.assert_awaited_once()
+        mock_db.commit.assert_awaited_once()
 
 
 # ============================================================================
@@ -441,7 +437,6 @@ class TestFactoryFunction:
 
     def test_get_incremental_scan_service(self):
         """Test getting incremental scan service."""
-        service = get_incremental_scan_service(scan_id=1, project_id=100)
+        service = get_incremental_scan_service(scan_id=1)
         assert isinstance(service, IncrementalScanService)
         assert service.scan_id == 1
-        assert service.project_id == 100

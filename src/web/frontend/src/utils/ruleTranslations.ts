@@ -261,12 +261,6 @@ const RULE_TRANSLATIONS: Record<string, RuleTranslation> = {
     description: '检测到潜在的 SQL 注入漏洞，用户输入可能被直接拼接到 SQL 查询中。',
     remediation: '使用参数化查询或 ORM 框架，避免直接拼接 SQL 字符串。对用户输入进行严格验证。'
   },
-  'suspicious_code_quality_issue': {
-    type: '代码质量',
-    name: '可疑代码质量问题',
-    description: '代码中存在质量问题，可能导致可维护性下降或潜在错误。',
-    remediation: '重构代码以提高可读性和可维护性。遵循代码规范和最佳实践。'
-  },
 };
 
 /**

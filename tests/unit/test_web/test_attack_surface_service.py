@@ -234,7 +234,9 @@ class TestAttackSurfaceService:
 
         assert summary["total_entry_points"] == 1
         assert summary["http_endpoints"] == 1
-        assert summary["static_found"] == 1
+        # static_found moved to create_finding_context's detection_sources;
+        # get_summary now exposes per-type counts and frameworks.
+        assert summary["frameworks"] == []
 
     def test_create_finding_context(self, attack_surface_service):
         """Test creating finding context from report."""

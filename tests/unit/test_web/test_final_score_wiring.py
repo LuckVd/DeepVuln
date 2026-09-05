@@ -24,8 +24,13 @@ from src.web.services.scan_orchestrator import ScanOrchestrator
 
 def _orch() -> ScanOrchestrator:
     """Lightweight orchestrator (no DB / no LLM) for unit tests."""
+    # applicability_gate off: these tests target P3/adjudication behavior,
+    # not P-A2. The gate's lightweight probes would otherwise scan the real
+    # "/tmp" and suppress findings based on whatever happens to live there.
     return ScanOrchestrator(
-        scan_id=1, source_path="/tmp", scan_config={}, progress_callback=MagicMock()
+        scan_id=1, source_path="/tmp",
+        scan_config={"applicability_gate": False},
+        progress_callback=MagicMock(),
     )
 
 

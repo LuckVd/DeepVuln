@@ -4,10 +4,11 @@ import { cn } from '@/shared/utils/cn';
 export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {
   label?: string;
   error?: string;
+  helperText?: string;
 }
 
 const Input = React.forwardRef<HTMLInputElement, InputProps>(
-  ({ className, type, label, error, ...props }, ref) => {
+  ({ className, type, label, error, helperText, ...props }, ref) => {
     return (
       <div className="space-y-2">
         {label && (
@@ -30,6 +31,9 @@ const Input = React.forwardRef<HTMLInputElement, InputProps>(
           {...props}
         />
         {error && <p className="text-xs text-critical font-mono">{error}</p>}
+        {!error && helperText && (
+          <p className="text-xs text-text-tertiary font-mono">{helperText}</p>
+        )}
       </div>
     );
   }

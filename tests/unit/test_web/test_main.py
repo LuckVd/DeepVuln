@@ -16,12 +16,17 @@ class TestFastAPIApp:
         assert app.version == "0.9.0"
 
     def test_routes_registered(self):
-        """Test that all expected routes are registered."""
-        routes = [route.path for route in app.routes if hasattr(route, "path")]
-        assert "/" in routes
-        assert "/health" in routes
-        assert "/api/v1/projects" in routes
-        assert "/api/v1/scans" in routes
+        """Test that all expected routes are registered.
+
+        FastAPI >=0.14x includes routers lazily (`_IncludedRouter`); resolve
+        concrete paths through the OpenAPI schema. The projects API was
+        removed in the web-only refactor — scans carry source info directly.
+        """
+        paths = set(app.openapi()["paths"].keys())
+        client = TestClient(app)
+        assert client.get("/health").status_code == 200
+        assert "/api/v1/scans" in paths
+        assert "/api/v1/projects" not in paths
 
 
 class TestRootEndpoints:
@@ -62,17 +67,11 @@ class TestRootEndpoints:
 class TestAPIEndpoints:
     """Test API endpoints (placeholder/implementing)."""
 
-    def test_projects_endpoint_exists(self):
-        """Test that projects endpoint is registered."""
-        # Just check that the route is registered
-        routes = [route.path for route in app.routes if hasattr(route, "path")]
-        assert "/api/v1/projects" in routes
-
     def test_scans_endpoint_exists(self):
-        """Test that scans endpoint is registered."""
-        # Just check that the route is registered
-        routes = [route.path for route in app.routes if hasattr(route, "path")]
-        assert "/api/v1/scans" in routes
+        """Test that scans endpoint is registered (projects API removed)."""
+        paths = set(app.openapi()["paths"].keys())
+        assert "/api/v1/scans" in paths
+        assert "/api/v1/scans/{scan_id}" in paths
 
 
 class TestCORS:

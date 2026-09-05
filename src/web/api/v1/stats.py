@@ -156,7 +156,8 @@ async def get_vulnerability_trends(
     # Organize by date
     trends = {}
     for date, severity, count in daily_data:
-        date_str = date.isoformat() if date else None
+        # func.date() returns a `date` on PostgreSQL but a `str` on SQLite.
+        date_str = str(date) if date else None
         if date_str not in trends:
             trends[date_str] = {
                 "critical": 0,

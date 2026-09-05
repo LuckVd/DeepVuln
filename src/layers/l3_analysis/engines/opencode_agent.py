@@ -127,6 +127,10 @@ class OpenCodeAgent(BaseEngine):
         "python", "java", "javascript", "typescript", "go", "ruby", "php",
         "csharp", "swift", "kotlin", "scala", "c", "cpp", "rust",
     ]
+    #: Honors ``request_stop`` between files/tasks so the orchestrator's
+    #: timeout path can keep already-completed findings instead of dropping
+    #: them with the cancelled coroutine.
+    supports_graceful_stop = True
 
     def __init__(
         self,
@@ -308,6 +312,10 @@ class OpenCodeAgent(BaseEngine):
         # Validate source path
         self.validate_source_path(source_path)
 
+        # A stop request set before scan() starts (orchestrator race) is
+        # honored; the flag is cleared in the finally below once this run's
+        # raw_output has captured it.
+
         # Check LLM availability
         if not self.is_available():
             result = self.create_scan_result(source_path, [])
@@ -416,6 +424,7 @@ class OpenCodeAgent(BaseEngine):
                     "provider": str(self.llm.provider),
                     "model": self.llm.model,
                     "analyzed_file_paths": [str(f.relative_to(source_path)) for f in target_files],
+                    "stopped_early": self.stop_requested,
                 },
             )
 
@@ -431,6 +440,10 @@ class OpenCodeAgent(BaseEngine):
                 success=False,
                 error_message=f"Scan failed: {e}",
             )
+        finally:
+            # Clear the cooperative-stop flag only after this run's
+            # raw_output captured it, so a reused engine starts clean.
+            self._reset_stop()
 
     # ------------------------------------------------------------------
     # P-A1: attack-surface task pool execution
@@ -492,6 +505,8 @@ class OpenCodeAgent(BaseEngine):
 
         async def _run_one(task: Any) -> None:
             async with semaphore:
+                if self.stop_requested:
+                    return
                 task_files = [source_path / f for f in task.files]
                 task_context = dict(context)
                 task_context["audit_task"] = task.describe()
@@ -548,10 +563,13 @@ class OpenCodeAgent(BaseEngine):
         if pending:
             await asyncio.gather(*[_run_one_safe(t) for t in pending])
 
-        # Unassigned sweep: leftover budget only, generic focus.
+        # Unassigned sweep: leftover budget only, generic focus. Skipped when
+        # a cooperative stop was requested mid-pool.
         files_in_tasks = sum(s["files"] for s in task_stats if s["status"] == "completed")
         sweep_budget = max(0, self.max_files - files_in_tasks)
-        sweep_files = [source_path / f for f in plan.unassigned_files][:sweep_budget]
+        sweep_files = [] if self.stop_requested else [
+            source_path / f for f in plan.unassigned_files
+        ][:sweep_budget]
         if sweep_files:
             sweep_findings = await self._analyze_files(
                 files=sweep_files,
@@ -585,6 +603,7 @@ class OpenCodeAgent(BaseEngine):
                 "provider": str(self.llm.provider),
                 "model": self.llm.model,
                 "analyzed_file_paths": analyzed_paths,
+                "stopped_early": self.stop_requested,
                 "task_summary": {
                     "tasks_total": len(plan.tasks),
                     "tasks_completed": sum(1 for s in task_stats if s["status"] == "completed"),
@@ -687,7 +706,11 @@ class OpenCodeAgent(BaseEngine):
         semaphore = asyncio.Semaphore(self.max_concurrent)
 
         async def _bounded_analyze(file_path: Path) -> list[Finding]:
+            if self.stop_requested:
+                return []
             async with semaphore:
+                if self.stop_requested:
+                    return []
                 return await self._analyze_single_file(
                     file_path=file_path,
                     source_path=source_path,

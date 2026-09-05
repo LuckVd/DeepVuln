@@ -560,7 +560,7 @@ export default function ScanDetailPage() {
             <h3 className="text-cyan font-mono font-bold">{t('scanDetail.vulnDistribution')}</h3>
             {(scan.findings_count ?? 0) > 0 && (
               <Badge variant="critical" className="font-mono text-xs">
-                {scan.findings_count} {t('p16.vulnCount').replace('{count}', String(scan.findings_count))}
+                {t('p16.vulnCount').replace('{count}', String(scan.findings_count))}
               </Badge>
             )}
           </div>

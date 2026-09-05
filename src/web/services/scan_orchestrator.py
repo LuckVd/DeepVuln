@@ -8,6 +8,7 @@ Reference: DeepAudit's in-process scanning approach
 """
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import tempfile
@@ -1110,6 +1111,9 @@ class ScanOrchestrator:
                         name,
                         len(result.findings),
                         result.duration_seconds or 0,
+                        files_analyzed=int(
+                            (result.raw_output or {}).get("files_analyzed", 0)
+                        ),
                     )
                     await self._save_engine_checkpoint(name)
                 except Exception as e:
@@ -1120,12 +1124,17 @@ class ScanOrchestrator:
         # gathering the whole batch first. A crash mid-batch then only
         # re-runs still-pending engines on resume, not the entire batch.
         if concurrent_engines:
-            pending_tasks = {
-                asyncio.create_task(
-                    self._run_engine_concurrent(name, engine)
-                ): name
-                for name, engine in concurrent_engines.items()
-            }
+            pending_tasks = {}
+            for name, engine in concurrent_engines.items():
+                # Emit start so engines_started/engines_completed stay
+                # balanced for the broadcaster's internal phase progress
+                # (only the CPU-intensive loop used to emit it).
+                await self.progress_callback.on_engine_start(name)
+                pending_tasks[
+                    asyncio.create_task(
+                        self._run_engine_concurrent(name, engine)
+                    )
+                ] = name
 
             while pending_tasks:
                 done, _ = await asyncio.wait(
@@ -1147,6 +1156,9 @@ class ScanOrchestrator:
                             name,
                             len(result.findings),
                             result.duration_seconds or 0,
+                            files_analyzed=int(
+                                (result.raw_output or {}).get("files_analyzed", 0)
+                            ),
                         )
                         await self._save_engine_checkpoint(name)
 
@@ -1154,29 +1166,69 @@ class ScanOrchestrator:
         self, name: str, engine: BaseEngine
     ) -> ScanResult:
         """Run an engine with timeout protection."""
-        timeout = self._get_engine_timeout(name)
-
-        try:
-            return await asyncio.wait_for(
-                self._run_engine(name, engine),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            raise TimeoutError(f"Engine {name} timed out after {timeout}s")
+        return await self._run_engine_managed(name, engine)
 
     async def _run_engine_concurrent(
         self, name: str, engine: BaseEngine
     ) -> ScanResult:
         """Run an engine in concurrent mode."""
-        timeout = self._get_engine_timeout(name)
+        return await self._run_engine_managed(name, engine)
 
+    async def _run_engine_managed(
+        self, name: str, engine: BaseEngine
+    ) -> ScanResult:
+        """Run an engine under a hard timeout.
+
+        Engines that advertise ``supports_graceful_stop`` (agent) get one
+        grace window after the timeout fires: the engine is asked to stop
+        starting new work and returns whatever it already completed, so the
+        tokens spent are not discarded with the cancelled coroutine. Other
+        engines are cancelled outright (historical behaviour).
+        """
+        timeout = self._get_engine_timeout(name)
+        grace = max(60, int(self.config.get("engine_stop_grace", 300)))
+        task = asyncio.ensure_future(self._run_engine(name, engine))
         try:
-            return await asyncio.wait_for(
-                self._run_engine(name, engine),
-                timeout=timeout,
-            )
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
         except asyncio.TimeoutError:
-            raise TimeoutError(f"Engine {name} timed out after {timeout}s")
+            pass
+        except asyncio.CancelledError:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            raise
+
+        if getattr(engine, "supports_graceful_stop", False):
+            logger.warning(
+                f"Scan {self.scan_id}: engine '{name}' timed out after "
+                f"{timeout}s — requesting cooperative stop (grace {grace}s), "
+                "partial findings will be kept"
+            )
+            engine.request_stop()
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.shield(task), timeout=grace
+                )
+                logger.warning(
+                    f"Scan {self.scan_id}: engine '{name}' stopped gracefully, "
+                    f"keeping {len(result.findings)} partial finding(s)"
+                )
+                return result
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"Scan {self.scan_id}: engine '{name}' did not finish "
+                    f"within the {grace}s grace window — cancelling"
+                )
+            except asyncio.CancelledError:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+                raise
+
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        raise TimeoutError(f"Engine {name} timed out after {timeout}s")
 
     async def _run_engine(self, name: str, engine: BaseEngine) -> ScanResult:
         """Run a single engine and collect findings."""
@@ -1422,7 +1474,9 @@ class ScanOrchestrator:
         timeouts = {
             "semgrep": 300,  # 5 minutes
             "codeql": 1800,  # 30 minutes
-            "agent": 600,  # 10 minutes
+            # Configurable: slow reasoning models can need far more than the
+            # historical 600s for a full file budget.
+            "agent": int(self.config.get("agent_timeout", 600)),
             "ast": 120,  # 2 minutes
         }
         return timeouts.get(engine_name, 300)
@@ -1854,6 +1908,7 @@ class ScanOrchestrator:
 
         # Store summary for later use in database
         self.adjudication_summary = summary.to_dict()
+        await self._persist_adjudication_summary()
 
         logger.info(
             f"Adjudication complete: {summary.total_findings} total, "
@@ -1866,6 +1921,40 @@ class ScanOrchestrator:
             "unique_findings": summary.unique_findings,
             "duplicates_removed": summary.duplicates_removed,
         }
+
+    async def _persist_adjudication_summary(self) -> None:
+        """Write the adjudication summary to the scan row (best effort).
+
+        Previously the summary was computed and stored only on the in-memory
+        orchestrator, so ``scans.adjudication_summary`` stayed NULL and the
+        API always reported an empty object.
+        """
+        if not self.adjudication_summary:
+            return
+        try:
+            async with self.db_session_factory() as db:
+                from src.web.repositories.scan import ScanRepository
+
+                scan_repo = ScanRepository()
+                scan = await scan_repo.get(db, id=self.scan_id)
+                if not scan:
+                    logger.warning(
+                        f"Scan {self.scan_id}: not found, cannot persist adjudication_summary"
+                    )
+                    return
+                await scan_repo.update(
+                    db,
+                    db_obj=scan,
+                    obj_in={"adjudication_summary": self.adjudication_summary},
+                )
+                await db.commit()
+                logger.info(
+                    f"Scan {self.scan_id}: adjudication_summary persisted"
+                )
+        except Exception as e:
+            logger.warning(
+                f"Scan {self.scan_id}: failed to persist adjudication_summary: {e}"
+            )
 
     async def _run_adversarial_verification(self) -> dict[str, int]:
         """Run adversarial verification on findings (P14-04).

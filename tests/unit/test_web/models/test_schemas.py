@@ -1,7 +1,11 @@
 """Unit tests for Pydantic schemas."""
 
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 from src.web.models.schemas import (
     ScanCreate, ScanResponse, ScanProgressResponse, TokenInfo, FindingSummary,
@@ -19,7 +23,7 @@ class TestScanSchemas:
         scan = ScanCreate(
             name="test-scan",
             source_type="local",
-            source_path="/opt/pro/DeepVuln/benchmarks/mini",
+            source_path=str(REPO_ROOT),
             scan_type=ScanType.FULL,
             config={"max_depth": 3}
         )
@@ -31,7 +35,7 @@ class TestScanSchemas:
             ScanCreate(
                 name="test-scan",
                 source_type="local",
-                source_path="/opt/pro/DeepVuln/benchmarks/mini",
+                source_path=str(REPO_ROOT),
                 scan_type="invalid"
             )
 

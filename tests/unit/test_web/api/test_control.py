@@ -33,16 +33,17 @@ def mock_async_session_local():
     mock_session.commit = AsyncMock()
     mock_session.flush = AsyncMock()
     mock_session.refresh = AsyncMock()
+    mock_session.rollback = AsyncMock()
+    mock_session.close = AsyncMock()
 
     with patch("src.web.models.database.AsyncSessionLocal", return_value=mock_session):
-        with patch("src.web.api.deps.AsyncSessionLocal", return_value=mock_session):
-            yield mock_session
+        yield mock_session
 
 
 @pytest.fixture
 def mock_app():
     """Create a test app with the scan router."""
-    from src.web.core.security import require_api_key
+    from src.web.core.security import require_api_key, require_auth
 
     app = FastAPI()
     # Include with the same prefix as the real app
@@ -50,7 +51,9 @@ def mock_app():
 
     # Create test client with dependency override
     client = TestClient(app)
-    # Override require_api_key to allow requests without API key in tests
+    # The router gates on require_auth (JWT/API-key); override it so tests
+    # can hit endpoints without credentials.
+    app.dependency_overrides[require_auth] = lambda: None
     app.dependency_overrides[require_api_key] = lambda: None
     return client
 

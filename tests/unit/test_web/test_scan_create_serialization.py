@@ -9,11 +9,15 @@ made every REST ``POST /scans`` fail with
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from pathlib import Path
+
 import pytest
 
 from src.web.models.scan import Scan
 from src.web.models.schemas import ScanCreate
 from src.web.services.scan_executor import ScanExecutor
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
@@ -35,7 +39,7 @@ async def test_create_scan_stores_config_as_dict(executor):
     scan_create = ScanCreate(
         name="audit-a5-regression",
         source_type="local",
-        source_path="/opt/pro/DeepVuln/benchmarks/mini",
+        source_path=str(REPO_ROOT),
         scan_type="base",
         # Explicit non-default config to prove real values survive the round trip.
         config={"engines": ["semgrep", "ast"], "adversarial": True},

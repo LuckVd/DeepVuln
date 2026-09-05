@@ -2,6 +2,8 @@
 
 from unittest.mock import AsyncMock, MagicMock, patch, Mock
 from datetime import datetime, timezone
+from pathlib import Path
+
 import pytest
 
 from src.web.services.scan_executor import ScanExecutor, get_scan_executor
@@ -21,8 +23,7 @@ def mock_async_session_local():
     mock_session.refresh = AsyncMock()
 
     with patch("src.web.models.database.AsyncSessionLocal", return_value=mock_session):
-        with patch("src.web.services.scan_executor.AsyncSessionLocal", return_value=mock_session):
-            yield mock_session
+        yield mock_session
 
 
 @pytest.fixture
@@ -34,6 +35,13 @@ def mock_scan():
     scan.status = ScanStatus.PENDING
     scan.scan_type = ScanType.FULL
     scan.config = {"engines": ["semgrep", "agent"]}
+    # ScanCreate validates these strictly (pydantic) — MagicMock attrs would
+    # be rejected when retry_scan reuses them to build a new ScanCreate.
+    scan.name = "test-scan"
+    scan.source_type = "local"
+    # must exist on disk and pass the sensitive-path validator
+    scan.source_path = str(Path(__file__).resolve().parents[2])
+    scan.branch = None
     scan.progress_percent = 0
     scan.current_phase = None
     scan.current_step = None
@@ -98,7 +106,6 @@ class TestScanExecutor:
         assert executor.phase_repo is not None
         assert executor.event_repo is not None
         assert executor.finding_repo is not None
-        assert executor.project_repo is not None
 
     def test_get_scan_executor_singleton(self):
         """Test get_scan_executor returns singleton instance."""
@@ -107,41 +114,31 @@ class TestScanExecutor:
         assert executor1 is executor2
 
     @pytest.mark.asyncio
-    async def test_create_scan(self, mock_project, mock_scan):
-        """Test creating a new scan."""
+    async def test_create_scan(self, mock_scan):
+        """Test creating a new scan (current source-based API)."""
         executor = ScanExecutor()
         scan_create = ScanCreate(
-            project_id=100,
+            name="test-scan",
+            source_type="local",
+            source_path=str(Path(__file__).resolve().parents[2]),
             scan_type=ScanType.FULL,
             config={"engines": ["semgrep", "agent"]},
         )
 
-        with patch.object(
-            executor.project_repo, "get", new=AsyncMock(return_value=mock_project)
+        with patch(
+            "src.web.services.scan_executor.get_session_local"
+        ) as mock_factory, patch.object(
+            executor.scan_repo, "create", new=AsyncMock(return_value=mock_scan)
         ):
-            with patch.object(
-                executor.scan_repo, "create", new=AsyncMock(return_value=mock_scan)
-            ):
-                with patch.object(executor, "_create_initial_phases", new=AsyncMock()):
-                    result = await executor.create_scan(100, scan_create)
+            mock_db = MagicMock()
+            mock_db.__aenter__ = AsyncMock(return_value=mock_db)
+            mock_db.__aexit__ = AsyncMock(return_value=None)
+            mock_db.commit = AsyncMock()
+            mock_factory.return_value = mock_db
+            result = await executor.create_scan(scan_create)
 
         assert result is not None
         assert result.id == 1
-        assert result.project_id == 100
-
-    @pytest.mark.asyncio
-    async def test_create_scan_project_not_found(self):
-        """Test creating a scan with non-existent project raises ValueError."""
-        executor = ScanExecutor()
-        scan_create = ScanCreate(
-            project_id=999,
-            scan_type=ScanType.FULL,
-            config={},
-        )
-
-        with patch.object(executor.project_repo, "get", new=AsyncMock(return_value=None)):
-            with pytest.raises(ValueError, match="Project 999 not found"):
-                await executor.create_scan(999, scan_create)
 
     @pytest.mark.asyncio
     async def test_get_scan_status(self, mock_scan):

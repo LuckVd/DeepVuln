@@ -33,7 +33,11 @@ def client(mock_db):
     async def optional_api_key_override():
         return None  # Return None for optional auth
 
+    async def require_auth_override():
+        pass  # Skip JWT/API-key auth check
+
     app.dependency_overrides[deps.get_db] = get_db_override
+    app.dependency_overrides[security.require_auth] = require_auth_override
     app.dependency_overrides[security.require_api_key] = require_api_key_override
     app.dependency_overrides[security.optional_api_key] = optional_api_key_override
 
@@ -49,27 +53,35 @@ class TestAPIRoutesRegistered:
     """Tests that all scan API routes are properly registered."""
 
     def test_routes_registered(self):
-        """Test that all scan routes are registered."""
-        routes = [route.path for route in app.routes if hasattr(route, "path")]
-        assert "/api/v1/scans" in routes
-        assert "/api/v1/scans/{scan_id}" in routes
-        assert "/api/v1/scans/{scan_id}/progress" in routes
-        assert "/api/v1/scans/{scan_id}/phases" in routes
-        assert "/api/v1/scans/{scan_id}/events" in routes
-        assert "/api/v1/scans/{scan_id}/agent-conversation" in routes
-        assert "/api/v1/scans/{scan_id}/current-file" in routes
-        assert "/api/v1/scans/{scan_id}/findings" in routes
-        assert "/api/v1/scans/{scan_id}/report" in routes
+        """Test that all scan routes are registered.
+
+        FastAPI >=0.14x includes routers lazily (`_IncludedRouter`), so
+        iterating `app.routes` on a fresh import finds nothing; resolve the
+        concrete paths through the OpenAPI schema instead.
+        """
+        paths = set(app.openapi()["paths"].keys())
+        for expected in (
+            "/api/v1/scans",
+            "/api/v1/scans/{scan_id}",
+            "/api/v1/scans/{scan_id}/progress",
+            "/api/v1/scans/{scan_id}/phases",
+            "/api/v1/scans/{scan_id}/events",
+            "/api/v1/scans/{scan_id}/agent-conversation",
+            "/api/v1/scans/{scan_id}/current-file",
+            "/api/v1/scans/{scan_id}/findings",
+            "/api/v1/scans/{scan_id}/report",
+        ):
+            assert expected in paths, f"{expected} not registered"
 
 
 class TestRequestBodyValidation:
     """Tests for request body validation."""
 
-    def test_create_scan_missing_project_id(self, client):
-        """Test that project_id is required."""
+    def test_create_scan_missing_name(self, client):
+        """Test that name is required (project_id removed from schema)."""
         response = client.post(
             "/api/v1/scans",
-            json={"scan_type": "full"}
+            json={"source_type": "local", "source_path": "/opt", "scan_type": "full"}
         )
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
 
@@ -77,7 +89,7 @@ class TestRequestBodyValidation:
         """Test that scan_type is required."""
         response = client.post(
             "/api/v1/scans",
-            json={"project_id": 1}
+            json={"name": "x", "source_type": "local", "source_path": "/opt"}
         )
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
 
@@ -85,7 +97,7 @@ class TestRequestBodyValidation:
         """Test that invalid scan_type is rejected."""
         response = client.post(
             "/api/v1/scans",
-            json={"project_id": 1, "scan_type": "invalid"}
+            json={"name": "x", "source_type": "local", "source_path": "/opt", "scan_type": "invalid"}
         )
         assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
 

@@ -29,6 +29,10 @@ class BaseEngine(ABC):
     name: str = "base"
     description: str = "Base analysis engine"
     supported_languages: list[str] = []
+    #: Subclasses able to return partial findings after a cooperative stop
+    #: (``request_stop``) set this; the orchestrator then grants a grace
+    #: window instead of cancelling outright on timeout.
+    supports_graceful_stop: bool = False
 
     def __init__(
         self,
@@ -45,6 +49,22 @@ class BaseEngine(ABC):
         self.timeout = timeout
         self.max_memory_mb = max_memory_mb
         self._last_scan_result: ScanResult | None = None
+        self._stop_event: asyncio.Event | None = None
+
+    @property
+    def stop_requested(self) -> bool:
+        """Whether ``request_stop`` was called (cooperative stop flag)."""
+        return self._stop_event is not None and self._stop_event.is_set()
+
+    def request_stop(self) -> None:
+        """Ask the engine to stop starting new work and wrap up soon."""
+        if self._stop_event is None:
+            self._stop_event = asyncio.Event()
+        self._stop_event.set()
+
+    def _reset_stop(self) -> None:
+        """Clear the stop flag before a (re)start of ``scan``."""
+        self._stop_event = None
 
     @abstractmethod
     async def scan(

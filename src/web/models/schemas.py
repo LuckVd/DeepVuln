@@ -202,6 +202,23 @@ class ScanConfig(BaseModel):
         description="Maximum number of audit tasks the planner may produce",
     )
 
+    # Agent engine hard timeout. Slow reasoning models (single LLM call can
+    # run minutes) need far more than the historical 600s for a full file
+    # budget; on timeout the agent now stops cooperatively and keeps its
+    # already-completed findings instead of discarding them.
+    agent_timeout: int = Field(
+        default=600,
+        ge=60,
+        le=14400,
+        description="Agent engine timeout in seconds (graceful stop keeps partial findings)",
+    )
+    engine_stop_grace: int = Field(
+        default=300,
+        ge=30,
+        le=3600,
+        description="Grace window in seconds for an engine to return partial results after its timeout fires",
+    )
+
     # Phase 20 P-A2: applicability gate — vulnerability classes without their
     # prerequisite surface (no auth mechanism, no HTTP, no crypto API probed…)
     # are cut from agent focus, merged into semgrep's rule exclusions, and
@@ -256,7 +273,7 @@ class PhaseInfo(BaseModel):
     name: str
     status: str
     progress_percent: int = 0
-    duration_seconds: Optional[int] = None
+    duration_seconds: Optional[float] = None
     findings: int = 0
     tokens_used: int = 0
 

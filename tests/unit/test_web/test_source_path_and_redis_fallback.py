@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 from src.web.models.schemas import ScanCreate
 
 
@@ -36,9 +38,9 @@ class TestLocalSourcePathValidation:
     def test_allows_existing_non_sensitive_dir(self):
         s = ScanCreate(
             name="t", source_type="local",
-            source_path="/opt/pro/DeepVuln/benchmarks/mini", scan_type="full",
+            source_path=str(REPO_ROOT), scan_type="full",
         )
-        assert s.source_path == "/opt/pro/DeepVuln/benchmarks/mini"
+        assert s.source_path == str(REPO_ROOT)
 
     def test_git_source_skips_local_validation(self):
         s = ScanCreate(
