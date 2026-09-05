@@ -1896,6 +1896,10 @@ class ScanOrchestrator:
         adversarial_config = self.config.get("adversarial", False)
         max_rounds = self.config.get("adversarial_max_rounds", 5)
         round_timeout = self.config.get("adversarial_round_timeout", 600)
+        # Per-finding wall-clock budget for one full multi-round debate. Default
+        # 900s — the old hard-coded 300s fired mid-debate and mislabeled findings
+        # as "uncertain / 10% confidence". Tune via scan config if needed.
+        per_finding_timeout = self.config.get("adversarial_per_finding_timeout", 900)
 
         if not adversarial_config:
             logger.info("Adversarial verification disabled by config")
@@ -1911,6 +1915,7 @@ class ScanOrchestrator:
             round_timeout=round_timeout,
             progress_callback=self._adversarial_progress_callback,
             llm_client=self.llm_client,  # 复用 orchestrator 的 llm_client
+            per_finding_timeout=per_finding_timeout,
         )
 
         if adversarial_service is None:

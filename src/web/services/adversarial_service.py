@@ -86,6 +86,12 @@ class AdversarialService:
 
     # Default timeout per round (seconds)
     DEFAULT_ROUND_TIMEOUT = 180  # 3 minutes
+    # Default per-finding timeout for the whole multi-round debate (seconds).
+    # A full 5-round debate (attacker + defender + arbiter per round) against a
+    # moderately slow LLM endpoint legitimately needs several minutes; the old
+    # hard-coded 300s cap fired mid-debate and silently stamped findings as
+    # "uncertain / 10%" (see verify_findings_batch).
+    DEFAULT_PER_FINDING_TIMEOUT = 900  # 15 minutes
 
     def __init__(
         self,
@@ -95,6 +101,7 @@ class AdversarialService:
         progress_callback: Optional[Callable[[str, dict[str, Any]], None]] = None,
         language: str = "zh",
         concurrency_manager: Any | None = None,
+        per_finding_timeout: int = DEFAULT_PER_FINDING_TIMEOUT,
     ):
         """Initialize the adversarial service.
 
@@ -105,6 +112,9 @@ class AdversarialService:
             progress_callback: Optional callback for real-time updates
             language: Output language for debate content ("en" or "zh", default "zh")
             concurrency_manager: Optional LLMConcurrencyManager for adaptive concurrency
+            per_finding_timeout: Wall-clock budget for one finding's entire debate
+                (default 900s). Bounded so a single hung LLM call can't stall the
+                phase, but wide enough that multi-round debates complete.
         """
         self.llm_client = llm_client
         self.max_rounds = max_rounds
@@ -112,6 +122,7 @@ class AdversarialService:
         self.progress_callback = progress_callback
         self.language = language
         self._concurrency_manager = concurrency_manager
+        self._per_finding_timeout = per_finding_timeout
 
         # Create verifier configuration
         self.config = AdversarialVerifierConfig(
@@ -511,8 +522,9 @@ class AdversarialService:
         results = {}
 
         # Per-finding timeout: prevent a single stuck LLM call from blocking
-        # the entire adversarial verification phase.  Default 300s per finding.
-        per_finding_timeout = getattr(self, '_per_finding_timeout', 300)
+        # the entire adversarial verification phase. Set in __init__ from the
+        # per_finding_timeout constructor arg (default 900s).
+        per_finding_timeout = getattr(self, '_per_finding_timeout', self.DEFAULT_PER_FINDING_TIMEOUT)
 
         if self._concurrency_manager:
             # Use adaptive concurrency manager (shared with agent scan)
@@ -553,17 +565,35 @@ class AdversarialService:
                 if is_timeout:
                     logger.warning(
                         f"Finding {finding.id} verification timed out "
-                        f"(limit={per_finding_timeout}s), marking as uncertain"
+                        f"(limit={per_finding_timeout}s), marking as timeout"
                     )
+                    # A timeout is NOT a verification outcome — it means the
+                    # debate never finished. Store the honest TIMEOUT status
+                    # (distinct from UNCERTAIN = "finished but unsure") so the
+                    # UI can tell the two apart and suggest a re-run instead of
+                    # showing a misleading "10% confidence / no debate" card.
+                    results[finding.id] = {
+                        "finding_id": finding.id,
+                        "status": AdversarialStatus.TIMEOUT.value,
+                        "confidence": 0.1,
+                        "reasoning": (
+                            f"对抗验证超过单 finding 上限（{per_finding_timeout}s）被中止，"
+                            f"未完成多轮辩论。可在配置中提高 "
+                            f"adversarial_per_finding_timeout 后重跑。"
+                        ),
+                        "error": str(result),
+                        "timeout": True,
+                    }
                 else:
                     logger.error(f"Error verifying finding {finding.id}: {result}")
-                results[finding.id] = {
-                    "finding_id": finding.id,
-                    "status": AdversarialStatus.UNCERTAIN.value,
-                    "confidence": 0.1,
-                    "error": str(result),
-                    "timeout": is_timeout,
-                }
+                    results[finding.id] = {
+                        "finding_id": finding.id,
+                        "status": AdversarialStatus.UNCERTAIN.value,
+                        "confidence": 0.1,
+                        "reasoning": f"验证过程异常：{result}",
+                        "error": str(result),
+                        "timeout": False,
+                    }
             else:
                 results[finding.id] = result
 
@@ -599,6 +629,7 @@ def create_adversarial_service(
     progress_callback: Optional[Callable[[str, dict[str, Any]], None]] = None,
     db_session_factory: Optional[Callable[[], AsyncSession]] = None,
     language: str = "zh",
+    per_finding_timeout: int = AdversarialService.DEFAULT_PER_FINDING_TIMEOUT,
 ) -> AdversarialService:
     """Factory function to create an AdversarialService.
 
@@ -609,6 +640,7 @@ def create_adversarial_service(
         round_timeout: Timeout per round in seconds (default 180)
         progress_callback: Optional callback for real-time updates
         db_session_factory: Optional factory function for creating DB sessions
+        per_finding_timeout: Wall-clock budget for one finding's debate (default 900s)
 
     Returns:
         Configured AdversarialService instance
@@ -635,6 +667,7 @@ def create_adversarial_service(
         round_timeout=round_timeout,
         progress_callback=progress_callback,
         language=language,
+        per_finding_timeout=per_finding_timeout,
     )
 
 
@@ -646,6 +679,7 @@ async def create_adversarial_service_from_db(
     llm_client=None,
     language: str = "zh",
     concurrency_manager: Any | None = None,
+    per_finding_timeout: int = AdversarialService.DEFAULT_PER_FINDING_TIMEOUT,
 ) -> Optional[AdversarialService]:
     """Factory function to create an AdversarialService from database config.
 
@@ -655,6 +689,8 @@ async def create_adversarial_service_from_db(
         round_timeout: Timeout per round in seconds (default 180)
         progress_callback: Optional callback for real-time updates
         llm_client: Optional existing LLM client to reuse (P18-Bugfix)
+        concurrency_manager: Optional LLMConcurrencyManager for adaptive concurrency
+        per_finding_timeout: Wall-clock budget for one finding's debate (default 900s)
 
     Returns:
         Configured AdversarialService instance, or None if no config found
@@ -681,4 +717,5 @@ async def create_adversarial_service_from_db(
             progress_callback=progress_callback,
             language=language,
             concurrency_manager=concurrency_manager,
+            per_finding_timeout=per_finding_timeout,
         )
