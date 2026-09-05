@@ -39,8 +39,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
 TARGET_BASE_URL = "https://opencode.ai/zen/go/v1"
-TARGET_MODEL = "deepseek-v4-flash"
-CONFIG_NAME = "opencode-go / deepseek-v4-flash (DSH)"
+TARGET_MODEL = "omen-alpha"
+CONFIG_NAME = "opencode-go / omen-alpha (DSH)"
 # 来自 dsh pi-ai providers/data/opencode-go.json 的模型元数据
 CONTEXT_SIZE = 1_000_000
 MAX_TOKENS = 131_072
