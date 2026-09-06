@@ -1276,6 +1276,28 @@ class ScanOrchestrator:
             )
             return None
 
+    def _entry_file_paths(self) -> list[str]:
+        """Repo-relative paths of L1 attack-surface entry-point files.
+
+        Feeds the agent engine's FileSelector so the iterative audit loop
+        starts at files attackers actually reach. Best-effort: any
+        normalization failure just drops the file from the seed set.
+        """
+        if self.attack_surface_report_obj is None:
+            return []
+        entry_points = getattr(self.attack_surface_report_obj, "entry_points", None) or []
+        source_root = Path(str(self.source_path)).resolve()
+        out: list[str] = []
+        for ep in entry_points:
+            try:
+                p = Path(str(ep.file)).resolve()
+                rel = p.relative_to(source_root).as_posix()
+            except (ValueError, OSError, AttributeError):
+                continue
+            if rel not in out:
+                out.append(rel)
+        return out
+
     def _build_task_plan(self) -> Optional[Dict[str, Any]]:
         """Build the P-A1 task plan from the gate + attack surface.
 
@@ -1415,6 +1437,10 @@ class ScanOrchestrator:
         elif name == "agent":
             options["max_files"] = self.config.get("agent_max_files", 50)
             options["tech_stack"] = self.tech_stack
+            options["early_stop_patience"] = self.config.get(
+                "agent_early_stop_patience", 30
+            )
+            options["entry_files"] = self._entry_file_paths()
 
             # IMPORTANT: Pass orchestrator's LLM client to agent engine
             # This ensures token usage is tracked consistently

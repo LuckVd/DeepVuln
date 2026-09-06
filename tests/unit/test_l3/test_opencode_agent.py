@@ -522,3 +522,199 @@ class TestOpenCodeAgentTokenTracking:
         # Token usage should be tracked internally
         # In real usage, this would be updated after scans
         assert isinstance(agent.get_token_usage(), int)
+
+
+class ScriptedLLMClient(LLMClient):
+    """Mock client returning scripted responses in order (then a default)."""
+
+    provider = LLMProvider.CUSTOM
+
+    def __init__(self, responses: list[str]):
+        super().__init__(model="mock-model")
+        self._responses = list(responses)
+        self.prompts: list[str] = []
+
+    @property
+    def is_available(self) -> bool:
+        return True
+
+    async def complete(self, prompt: str, **options) -> LLMResponse:
+        self.prompts.append(prompt)
+        content = self._responses.pop(0) if self._responses else '{"findings": []}'
+        return LLMResponse(
+            content=content,
+            model="mock-model",
+            provider=self.provider,
+            usage=TokenUsage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+        )
+
+    async def complete_with_messages(
+        self,
+        messages: list[dict[str, str]],
+        **options,
+    ) -> LLMResponse:
+        return await self.complete(messages[-1]["content"] if messages else "", **options)
+
+
+def _finding_response(vuln_type: str = "sql_injection") -> str:
+    return json.dumps({
+        "findings": [{
+            "type": vuln_type,
+            "severity": "high",
+            "confidence": 0.9,
+            "title": "测试发现",
+            "description": "测试",
+            "line": 3,
+        }],
+        "follow_up_files": [],
+    })
+
+
+class TestIterativeScanLoop:
+    """Tests for the follow-up-driven iterative audit loop (flat path)."""
+
+    def _project(self, tmp_path, n_files: int = 4) -> Path:
+        for i in range(n_files):
+            p = tmp_path / f"module_{i}.py"
+            p.write_text(f"def fn_{i}(data):\n    return data + {i}\n" * 3)
+        return tmp_path
+
+    @pytest.mark.asyncio
+    async def test_followup_file_gets_audited(self, tmp_path):
+        """LLM-requested follow-ups are validated and re-queued for audit."""
+        # server.py ranks first (risky path signals) and lands in batch 1
+        # together with filler.py; impl.py scores lowest so it is only
+        # audited after the follow-up request re-queues it.
+        (tmp_path / "server.py").write_text(
+            "import subprocess\n"
+            "def handle(req):\n"
+            "    return subprocess.run(req['cmd'], shell=True)\n"
+        )
+        (tmp_path / "filler.py").write_text("def filler(data):\n    return data\n" * 2)
+        (tmp_path / "impl.py").write_text(
+            "def raw_execute(query):\n    return query\n" * 2
+        )
+
+        responses = [
+            json.dumps({"findings": [], "follow_up_files": ["impl.py"]}),
+            '{"findings": []}',
+            _finding_response(),
+        ]
+        agent = OpenCodeAgent(llm_client=ScriptedLLMClient(responses), max_concurrent=1)
+        result = await agent.scan(source_path=tmp_path, early_stop_patience=30)
+
+        assert result.success is True
+        analyzed = result.raw_output["analyzed_file_paths"]
+        assert "impl.py" in analyzed
+        # impl.py was audited *after* the batch that requested it
+        assert analyzed.index("impl.py") > analyzed.index("server.py")
+        assert any(f.rule_id == "sql_injection" for f in result.findings)
+
+    @pytest.mark.asyncio
+    async def test_early_stop_after_patience(self, tmp_path):
+        """Loop stops after N consecutive files without new findings."""
+        self._project(tmp_path, n_files=5)
+        agent = OpenCodeAgent(llm_client=MockLLMClient(), max_concurrent=1)
+        result = await agent.scan(source_path=tmp_path, early_stop_patience=2)
+
+        assert result.success is True
+        assert result.raw_output["early_stop_reason"] == "no_new_findings"
+        assert result.raw_output["stopped_early"] is True
+        # batch_size = 2 → first batch of 2 files exhausts the patience
+        assert len(result.raw_output["analyzed_file_paths"]) == 2
+        assert result.raw_output["queue_remaining"] == 3
+
+    @pytest.mark.asyncio
+    async def test_findings_reset_patience(self, tmp_path):
+        """Files yielding findings reset the consecutive-empty counter."""
+        self._project(tmp_path, n_files=4)
+        responses = [
+            _finding_response("vuln_a"),
+            _finding_response("vuln_b"),
+            _finding_response("vuln_c"),
+        ]
+        agent = OpenCodeAgent(llm_client=ScriptedLLMClient(responses), max_concurrent=1)
+        result = await agent.scan(source_path=tmp_path, early_stop_patience=2)
+
+        # Every batch finds something, so no early stop fires before the
+        # queue drains.
+        assert result.raw_output["early_stop_reason"] is None
+        assert len(result.raw_output["analyzed_file_paths"]) == 4
+
+    @pytest.mark.asyncio
+    async def test_followup_paths_sanitized(self, tmp_path):
+        """Traversal / absolute / nonexistent follow-ups are rejected."""
+        (tmp_path / "real.py").write_text("def real():\n    return 1\n" * 2)
+        outside = tmp_path.parent / "outside.py"
+        outside.write_text("def outside():\n    return 1\n")
+
+        responses = [
+            json.dumps({
+                "findings": [],
+                "follow_up_files": [
+                    "../outside.py",
+                    "/etc/passwd",
+                    "does_not_exist.py",
+                    "real.py",
+                ],
+            }),
+            _finding_response(),
+        ]
+        agent = OpenCodeAgent(llm_client=ScriptedLLMClient(responses), max_concurrent=1)
+        result = await agent.scan(source_path=tmp_path, early_stop_patience=30)
+
+        # real.py itself was the only audited file: every follow-up request
+        # is invalid (traversal / absolute / missing / already processed).
+        assert result.raw_output["analyzed_file_paths"] == ["real.py"]
+
+    @pytest.mark.asyncio
+    async def test_entry_files_rank_first(self, tmp_path):
+        """Attack-surface entry files are audited before everything else."""
+        (tmp_path / "zebra_util.py").write_text("def zebra():\n    return 1\n" * 2)
+        (tmp_path / "server_main.py").write_text(
+            "def serve(request):\n    return request\n" * 2
+        )
+        agent = OpenCodeAgent(llm_client=MockLLMClient(), max_concurrent=1)
+        result = await agent.scan(
+            source_path=tmp_path,
+            entry_files=["server_main.py"],
+            early_stop_patience=0,
+        )
+
+        assert result.raw_output["analyzed_file_paths"][0] == "server_main.py"
+
+    @pytest.mark.asyncio
+    async def test_no_hard_file_cap(self, tmp_path):
+        """The queue is not truncated by agent_max_files anymore."""
+        self._project(tmp_path, n_files=8)
+        agent = OpenCodeAgent(
+            llm_client=MockLLMClient(), max_files=2, max_concurrent=1
+        )
+        result = await agent.scan(source_path=tmp_path, early_stop_patience=0)
+        assert len(result.raw_output["analyzed_file_paths"]) == 8
+
+    def test_parse_follow_ups(self):
+        """_parse_follow_ups handles valid, missing and malformed input."""
+        agent = OpenCodeAgent(llm_client=MockLLMClient())
+        assert agent._parse_follow_ups('{"follow_up_files": ["a.py", " b/c.py "]}') == [
+            "a.py",
+            "b/c.py",
+        ]
+        assert agent._parse_follow_ups('{"findings": []}') == []
+        assert agent._parse_follow_ups("not json at all") == []
+        assert agent._parse_follow_ups('{"follow_up_files": "a.py"}') == []
+
+    @pytest.mark.asyncio
+    async def test_trivial_files_never_audited(self, tmp_path):
+        """Empty / re-export-only files are filtered out of the queue."""
+        (tmp_path / "__init__.py").write_text("")
+        (tmp_path / "barrel.py").write_text("from .real import thing\n__all__ = ['thing']\n")
+        (tmp_path / "real.py").write_text("def thing():\n    return 1\n" * 2)
+
+        agent = OpenCodeAgent(llm_client=MockLLMClient(), max_concurrent=1)
+        result = await agent.scan(source_path=tmp_path, early_stop_patience=0)
+
+        analyzed = result.raw_output["analyzed_file_paths"]
+        assert "__init__.py" not in analyzed
+        assert "barrel.py" not in analyzed
+        assert "real.py" in analyzed

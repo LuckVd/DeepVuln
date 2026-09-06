@@ -1,5 +1,27 @@
 # Change Log
 
+## 2026-09-06
+
+### Agent 引擎文件选择重做 — 风险排序迭代审计循环（FileSelector + follow_up_files + early stop）✅
+
+- **动机**: 旧逻辑"按体积升序截断 max_files"在真实仓库上把审计预算烧在琐碎文件上（空 `__init__.py` 堆、config stub），且一锤子买卖不回头——agent 审到一半发现"需要看另一个文件才能确认"时没有机制去追看。
+- **新增 `src/layers/l3_analysis/engines/file_selector.py`**（确定性，零 LLM 成本）:
+  1. **琐碎过滤**: 空文件/纯 re-export barrel（py AST 判定 + js/go/rs/C 行形规则）/`.d.ts`/注释文件
+  2. **风险排序**: 入口点成员 +100（orchestrator 传入 L1 攻击面 entry files）→ 文件级 import/引用图 PageRank（aider 语义，重要性流向被引用方）×20 → 安全敏感路径/内容信号（封顶 30+15）
+  3. 队列全量返回不截断——消费顺序与终止条件归调用方
+  4. `FollowUpQueue`: 优先队列 + 跨批去重，follow-up 以父分衰减（×0.9，下限 60）入队
+- **改造 `opencode_agent.py`**:
+  - `_scan_iterative` 迭代循环替代扁平文件列表：按批（batch = max_concurrent×2）消费队列 → 每文件 LLM 响应可带 `follow_up_files`（最多 5 个，按重要性排序）→ 校验（拒绝绝对路径/`..`/仓库外/非分析扩展名/应跳过文件）后衰减入队 → 队列排空 / 连续 N 文件无新发现（early stop）/ 协作停止 / 引擎超时 四路终止
+  - `_parse_follow_ups` best-effort 解析（坏 JSON/缺字段 → 空列表，follow-up 是增强不是硬依赖）
+  - `_find_analyzable_files` 去掉体积排序（排序归 FileSelector）；显式 `files` 调用路径保持原语义不选不截
+  - raw_output 新增 `early_stop_reason` / `queue_remaining`
+- **Prompt**（`security_audit.py`）: 输出 schema 增 `follow_up_files` 字段 + 规则 11（需要看仓库其他文件才能确认/排除漏洞时列路径，最多 5 个，本文件足够则空数组，禁止猜路径）
+- **编排接线**:
+  - `scan_orchestrator.py` `_entry_file_paths()`: L1 攻击面 entry_points → 仓库相对路径（best-effort，归一化失败丢弃），经 engine options `entry_files` 传入；`early_stop_patience` 同路透传
+  - `schemas.py` `ScanConfig.agent_early_stop_patience`（默认 30，0=关闭）
+- **测试**: 新增 `test_file_selector.py`（21 个：三语言琐碎过滤 / 入口点优先 / PageRank 提升 / 风险信号 / 不截断 / FollowUpQueue 排序去重）+ `test_opencode_agent.py` 迭代循环组（9 个：follow-up 被追审 / patience 早停 / 新发现重置耐心 / 恶意路径清洗 / 入口点先审 / 无硬文件上限 / trivial 文件永不入审）；`test_l3+test_web` 全量 2444 passed / 0 failed 无回归
+- **待办**: mini 基线跑一轮量化（真实仓库定向收益在 owasp-subset/真实项目上更明显；mini 9 case 文件少，预期 token 持平或略降、FP 持平）
+
 ## 2026-09-05
 
 ### 本机裸机评测环境落地 + LLM 切换 omen-alpha + CodeQL 安装 + 双轮 mini 基线 ✅

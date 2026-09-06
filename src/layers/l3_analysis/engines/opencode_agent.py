@@ -11,6 +11,7 @@ import hashlib
 import logging
 import os
 import uuid
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -373,59 +374,65 @@ class OpenCodeAgent(BaseEngine):
 
             # Find files to analyze
             if files:
+                # Caller-decided surface (e.g. tests/tools) — analyze as given,
+                # no selection, no truncation.
                 target_files = [
                     source_path / f if not Path(f).is_absolute() else Path(f)
                     for f in files
                 ]
-            else:
-                target_files = self._find_analyzable_files(source_path)
 
-            # Limit number of files
-            if len(target_files) > self.max_files:
-                target_files = target_files[:self.max_files]
+                if not target_files:
+                    return self.finalize_scan_result(
+                        result,
+                        success=True,
+                        error_message="No analyzable files found.",
+                    )
 
-            if not target_files:
+                all_findings = await self._analyze_files(
+                    files=target_files,
+                    source_path=source_path,
+                    language=language,
+                    vulnerability_focus=vulnerability_focus,
+                    context=context or {},
+                )
+                if severity_filter:
+                    all_findings = [
+                        f for f in all_findings
+                        if f.severity in severity_filter
+                    ]
+                for finding in all_findings:
+                    result.add_finding(finding)
+
                 return self.finalize_scan_result(
                     result,
                     success=True,
-                    error_message="No analyzable files found.",
+                    raw_output={
+                        "files_analyzed": max(0, self._files_processed - self._files_failed),
+                        "total_files": len(target_files),
+                        "files_processed": self._files_processed,
+                        "files_failed": self._files_failed,
+                        "total_tokens": self._total_tokens,
+                        "provider": str(self.llm.provider),
+                        "model": self.llm.model,
+                        "analyzed_file_paths": [
+                            str(f.relative_to(source_path)) for f in target_files
+                        ],
+                        "stopped_early": self.stop_requested,
+                    },
                 )
 
-            # Analyze files concurrently
-            all_findings = await self._analyze_files(
-                files=target_files,
+            # No explicit file list: iteratively audit a risk-ranked queue with
+            # LLM-driven follow-ups. Replaces the historical size-ascending
+            # sort truncated to max_files, which on real repositories spent
+            # the whole budget on trivial files (empty __init__.py piles).
+            return await self._scan_iterative(
+                result=result,
                 source_path=source_path,
                 language=language,
                 vulnerability_focus=vulnerability_focus,
                 context=context or {},
-            )
-
-            # Apply severity filter
-            if severity_filter:
-                all_findings = [
-                    f for f in all_findings
-                    if f.severity in severity_filter
-                ]
-
-            # Add findings to result
-            for finding in all_findings:
-                result.add_finding(finding)
-
-            return self.finalize_scan_result(
-                result,
-                success=True,
-                raw_output={
-                    # files_analyzed means successful file analyses.
-                    "files_analyzed": max(0, self._files_processed - self._files_failed),
-                    "total_files": len(target_files),
-                    "files_processed": self._files_processed,
-                    "files_failed": self._files_failed,
-                    "total_tokens": self._total_tokens,
-                    "provider": str(self.llm.provider),
-                    "model": self.llm.model,
-                    "analyzed_file_paths": [str(f.relative_to(source_path)) for f in target_files],
-                    "stopped_early": self.stop_requested,
-                },
+                severity_filter=severity_filter,
+                options=options,
             )
 
         except LLMError as e:
@@ -632,6 +639,156 @@ class OpenCodeAgent(BaseEngine):
             # file_path is not relative to source_path
             return True
 
+    async def _scan_iterative(
+        self,
+        result: ScanResult,
+        source_path: Path,
+        language: str | None,
+        vulnerability_focus: list[str] | None,
+        context: dict[str, Any],
+        severity_filter: list | None,
+        options: dict[str, Any],
+    ) -> ScanResult:
+        """Risk-ranked, follow-up-driven audit loop (replaces flat file list).
+
+        The queue starts fully ranked by FileSelector (entry points first,
+        then reference-graph PageRank and risk signals) and never truncates.
+        Each audited file may yield ``follow_up_files`` from the LLM — files
+        it needs to see to confirm or refute a suspicion — which are pushed
+        back into the queue with a decayed priority. The loop ends when the
+        queue drains, the early-stop patience is exhausted (consecutive files
+        with no new findings), a cooperative stop is requested, or the engine
+        timeout fires.
+        """
+        from src.layers.l3_analysis.engines.file_selector import FileSelector, FollowUpQueue
+
+        selector = FileSelector(
+            source_path=source_path,
+            entry_files=set(options.get("entry_files") or []),
+            logger=self.logger,
+        )
+        discovered = self._find_analyzable_files(source_path)
+        ranked = selector.build_queue(discovered)
+        if not ranked:
+            return self.finalize_scan_result(
+                result,
+                success=True,
+                error_message="No analyzable files found.",
+            )
+
+        queue = FollowUpQueue()
+        queue.push_batch([(p, selector.last_scores.get(p, 0.0)) for p in ranked])
+
+        batch_size = max(1, self.max_concurrent) * 2
+        patience = max(0, int(options.get("early_stop_patience", 30) or 0))
+        followup_cap_per_file = 5
+        followup_spawned: dict[str, int] = defaultdict(int)
+
+        processed: set[Path] = set()
+        analyzed_order: list[Path] = []
+        all_findings: list[Finding] = []
+        files_since_finding = 0
+        early_stop_reason: str | None = None
+
+        while queue and not self.stop_requested:
+            batch = queue.pop_batch(batch_size)
+            followup_map: dict[str, list[str]] = {}
+            findings = await self._analyze_files(
+                files=[path for path, _ in batch],
+                source_path=source_path,
+                language=language,
+                vulnerability_focus=vulnerability_focus,
+                context=context,
+                collect_followups=followup_map,
+            )
+            all_findings.extend(findings)
+
+            batch_scores = dict(batch)
+            for path, _ in batch:
+                processed.add(path)
+                analyzed_order.append(path)
+
+            if findings:
+                files_since_finding = 0
+            else:
+                files_since_finding += len(batch)
+
+            if patience and files_since_finding >= patience:
+                early_stop_reason = "no_new_findings"
+                self.logger.info(
+                    f"Iterative audit early stop: {files_since_finding} consecutive "
+                    f"file(s) without new findings (patience={patience})"
+                )
+                break
+
+            # LLM-requested follow-ups: validate, weight, re-queue.
+            pushes: list[tuple[Path, float]] = []
+            for parent_rel, fu_rels in followup_map.items():
+                parent_path = source_path / parent_rel
+                parent_score = batch_scores.get(parent_path)
+                if parent_score is None:
+                    parent_score = max(
+                        (s for p, s in batch if p == parent_path), default=0.0
+                    )
+                for rel in fu_rels:
+                    if followup_spawned[parent_rel] >= followup_cap_per_file:
+                        break
+                    target = self._resolve_followup(source_path, rel)
+                    if target is None or queue.seen(target) or target in processed:
+                        continue
+                    followup_spawned[parent_rel] += 1
+                    pushes.append(
+                        (target, max(parent_score * 0.9, 60.0))
+                    )
+            if pushes:
+                queue.push_batch(pushes)
+
+        if severity_filter:
+            all_findings = [
+                f for f in all_findings
+                if f.severity in severity_filter
+            ]
+        for finding in all_findings:
+            result.add_finding(finding)
+
+        return self.finalize_scan_result(
+            result,
+            success=True,
+            raw_output={
+                "files_analyzed": max(0, self._files_processed - self._files_failed),
+                "total_files": len(processed),
+                "files_processed": self._files_processed,
+                "files_failed": self._files_failed,
+                "total_tokens": self._total_tokens,
+                "provider": str(self.llm.provider),
+                "model": self.llm.model,
+                "analyzed_file_paths": [
+                    p.relative_to(source_path).as_posix() for p in analyzed_order
+                ],
+                "stopped_early": early_stop_reason is not None or self.stop_requested,
+                "early_stop_reason": early_stop_reason,
+                "queue_remaining": len(queue),
+            },
+        )
+
+    def _resolve_followup(self, source_path: Path, rel: str) -> Path | None:
+        """Validate an LLM-requested follow-up path; None when untrustworthy."""
+        rel = (rel or "").strip().replace("\\", "/")
+        if not rel or rel.startswith(("/", "~")) or ".." in rel.split("/"):
+            return None
+        try:
+            candidate = (source_path / rel).resolve()
+            candidate.relative_to(source_path.resolve())
+        except (ValueError, OSError):
+            return None
+        if not candidate.is_file():
+            return None
+        if candidate.suffix.lower() not in ANALYZABLE_EXTENSIONS:
+            return None
+        if self._should_skip_file(candidate, source_path):
+            return None
+        return candidate
+
     def _detect_language(self, source_path: Path) -> str | None:
         """Detect the primary programming language of a project."""
         extensions: dict[str, int] = {}
@@ -689,9 +846,8 @@ class OpenCodeAgent(BaseEngine):
 
                 files.append(file_path)
 
-        # Sort by size (analyze smaller files first)
-        files.sort(key=lambda f: f.stat().st_size)
-
+        # Ordering is the FileSelector's job (risk-ranked); discovery returns
+        # the candidate set only.
         return files
 
     async def _analyze_files(
@@ -701,8 +857,14 @@ class OpenCodeAgent(BaseEngine):
         language: str,
         vulnerability_focus: list[str] | None,
         context: dict[str, Any],
+        collect_followups: dict[str, list[str]] | None = None,
     ) -> list[Finding]:
-        """Analyze multiple files concurrently with bounded parallelism."""
+        """Analyze multiple files concurrently with bounded parallelism.
+
+        When ``collect_followups`` is given, each per-file LLM response's
+        ``follow_up_files`` requests are collected into it, keyed by the
+        audited file's repo-relative path.
+        """
         semaphore = asyncio.Semaphore(self.max_concurrent)
 
         async def _bounded_analyze(file_path: Path) -> list[Finding]:
@@ -717,6 +879,7 @@ class OpenCodeAgent(BaseEngine):
                     language=language,
                     vulnerability_focus=vulnerability_focus,
                     context=context,
+                    collect_followups=collect_followups,
                 )
 
         tasks = [_bounded_analyze(fp) for fp in files]
@@ -740,6 +903,7 @@ class OpenCodeAgent(BaseEngine):
         language: str,
         vulnerability_focus: list[str] | None,
         context: dict[str, Any],
+        collect_followups: dict[str, list[str]] | None = None,
     ) -> list[Finding]:
         """Analyze a single file using the LLM."""
         # Use global LLM concurrency manager (shared across all engines)
@@ -841,6 +1005,12 @@ class OpenCodeAgent(BaseEngine):
                     file_path=relative_path,
                     source_path=source_path,
                 )
+
+                # Collect LLM-requested follow-up files for the iterative loop
+                if collect_followups is not None:
+                    follow_ups = self._parse_follow_ups(response.content)
+                    if follow_ups:
+                        collect_followups[relative_path] = follow_ups
 
                 # P9-01: Attach CPG path information to findings
                 if cpg_paths and findings:
@@ -1077,6 +1247,27 @@ class OpenCodeAgent(BaseEngine):
             )
 
         return findings
+
+    def _parse_follow_ups(self, response: str) -> list[str]:
+        """Extract ``follow_up_files`` requests from an audit response.
+
+        Best-effort: malformed JSON or a missing field simply yields an empty
+        list — follow-ups are an enhancement, never a hard dependency.
+        """
+        try:
+            data = robust_json_loads(response)
+        except Exception:  # noqa: BLE001 — best-effort by design
+            return []
+        if not isinstance(data, dict):
+            return []
+        raw = data.get("follow_up_files")
+        if not isinstance(raw, list):
+            return []
+        cleaned: list[str] = []
+        for item in raw[:10]:
+            if isinstance(item, str) and item.strip():
+                cleaned.append(item.strip())
+        return cleaned
 
     def _convert_suspicious_to_finding(
         self,

@@ -9,7 +9,13 @@
 
 ---
 
-## 🆕 2026-09-05 会话产出 — 本机评测环境 + omen-alpha + CodeQL（详见 change-log 2026-09-05）
+## 🆕 2026-09-06 会话产出 — Agent 迭代审计循环（FileSelector + follow_up_files）
+
+- **交付**（commit 见 change-log 2026-09-06）: agent 引擎文件选择重做——`FileSelector` 琐碎过滤 + 确定性风险排序（入口点/PageRank/风险信号）替代"体积升序截断 max_files"；迭代循环支持 LLM `follow_up_files` 追看（路径校验 + 衰减优先级回队）+ 连续无发现早停（`agent_early_stop_patience`，默认 30）；orchestrator 把 L1 攻击面入口点喂给 agent
+- **测试**: test_file_selector 21 个 + test_opencode_agent 迭代循环 9 个；test_l3+test_web 全量 **2444 passed / 0 failed**
+- **待办**: mini 基线跑一轮量化（预期 token 持平或略降、FP 持平——mini 文件少，定向收益在真实仓库）；之后回到下方 2026-09-05 的优先级序（N3 → N2 → N6/N7）
+
+---
 
 - **本机（WSL2）裸机评测栈已常驻**: sqlite（data/deepvuln.db）+ Redis + celery（--pool=solo）+ uvicorn :8000；`.venv` Python 3.14 全依赖装好。重启命令: `redis-server --daemonize yes` + `.venv/bin/python -m celery -A src.web.tasks.scan_tasks worker -l info -Q scan --pool=solo`（需 `set -a; . ./.env; set +a`）+ `.venv/bin/python -m uvicorn src.web.main:app --port 8000`。admin 密码见 .env 注释
 - **LLM = opencode-go / omen-alpha**（seed_llm_config.py 已切；key 在 DB llm_configs）。omen 是 reasoning 模型：max_tokens 必须给足；网关 CF 1010 封 Python-urllib 默认 UA（httpx 默认 UA 放行）；84 请求压测 100% 成功

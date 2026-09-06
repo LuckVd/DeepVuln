@@ -212,6 +212,15 @@ class ScanConfig(BaseModel):
         le=14400,
         description="Agent engine timeout in seconds (graceful stop keeps partial findings)",
     )
+    agent_early_stop_patience: int = Field(
+        default=30,
+        ge=0,
+        le=1000,
+        description=(
+            "Iterative audit loop: stop after N consecutive files without "
+            "new findings (0 disables early stop)"
+        ),
+    )
     engine_stop_grace: int = Field(
         default=300,
         ge=30,
