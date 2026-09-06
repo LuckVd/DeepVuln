@@ -9,11 +9,16 @@
 
 ---
 
-## 🆕 2026-09-06 会话产出 — Agent 迭代审计循环（FileSelector + follow_up_files）
+## 🆕 2026-09-06 会话产出 — Agent 迭代审计循环（FileSelector + follow_up_files）✅ 已验证
 
-- **交付**（commit 见 change-log 2026-09-06）: agent 引擎文件选择重做——`FileSelector` 琐碎过滤 + 确定性风险排序（入口点/PageRank/风险信号）替代"体积升序截断 max_files"；迭代循环支持 LLM `follow_up_files` 追看（路径校验 + 衰减优先级回队）+ 连续无发现早停（`agent_early_stop_patience`，默认 30）；orchestrator 把 L1 攻击面入口点喂给 agent
+- **交付**（`1f177bc`）: agent 引擎文件选择重做——`FileSelector` 琐碎过滤 + 确定性风险排序（入口点/PageRank/风险信号）替代"体积升序截断 max_files"；迭代循环支持 LLM `follow_up_files` 追看（路径校验 + 衰减优先级回队）+ 连续无发现早停（`agent_early_stop_patience`，默认 30）；orchestrator 把 L1 攻击面入口点喂给 agent
 - **测试**: test_file_selector 21 个 + test_opencode_agent 迭代循环 9 个；test_l3+test_web 全量 **2444 passed / 0 failed**
-- **待办**: mini 基线跑一轮量化（预期 token 持平或略降、FP 持平——mini 文件少，定向收益在真实仓库）；之后回到下方 2026-09-05 的优先级序（N3 → N2 → N6/N7）
+- **mini 验证（双轮，详见 change-log 2026-09-06）**: 任务池路径回归轮 TP9/FP14/F1 0.562/164.7K；迭代循环轮（task_split=false）TP9/FP13/F1 0.581/193.5K——召回四连稳 9/9，FP 在 agent 波动带内，循环端到端无回归。mini 太小（每例 2-3 文件），循环收益要在真实仓库体现（手工实测 1388 候选/过滤 113 琐碎/49 入口点）
+- **⚠️ 下一步优先级更新**:
+  1. **任务池集成缺口**：默认 task_split=True 的 `_scan_with_tasks` 不经过 FileSelector/迭代循环（逐任务文件清单来自 plan + sweep 按 plan 顺序截断）——真实仓库默认配置下新循环不生效。方案：sweep 接 FileSelector + 逐任务 follow-up
+  2. **N3** agent 低价值 FP 校准（最大 FP 源，报告口径可默认 conf≥0.8/0.9）
+  3. **N2** owasp-subset 150 例（先给 make_owasp_subset.py 加 pom.xml 包装让 Java 吃到 CodeQL）
+  4. N6/N7 维持；观察项：Finding.status pending vs conditional 语义
 
 ---
 
@@ -124,11 +129,11 @@ export DEEPVULN_SECURITY_JWT_SECRET="<openssl rand hex 32>"  # 或读 /tmp/dv_jw
 # ↑ 启动前: unset ALL_PROXY all_proxy
 
 # benchmark
-DEEPVULN_URL=http://127.0.0.1:8000 DEEPVULN_USER=admin DEEPVULN_PASS=dvbench2026 \
+DEEPVULN_URL=http://127.0.0.1:8000 DEEPVULN_USER=admin DEEPVULN_PASS='DvBench#2026' \
     .venv/bin/python benchmarks/eval/run_benchmark.py --target mini
 ```
 
-⚠️ admin 密码已改为 dvbench2026（首次 seed 后改密）。DB 在 `data/deepvuln.db`。
+⚠️ admin 密码为 `DvBench#2026`（2026-09-05 重置；旧记录 dvbench2026 已失效）。DB 在 `data/deepvuln.db`。
 
 ---
 

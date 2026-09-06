@@ -20,7 +20,16 @@
   - `scan_orchestrator.py` `_entry_file_paths()`: L1 攻击面 entry_points → 仓库相对路径（best-effort，归一化失败丢弃），经 engine options `entry_files` 传入；`early_stop_patience` 同路透传
   - `schemas.py` `ScanConfig.agent_early_stop_patience`（默认 30，0=关闭）
 - **测试**: 新增 `test_file_selector.py`（21 个：三语言琐碎过滤 / 入口点优先 / PageRank 提升 / 风险信号 / 不截断 / FollowUpQueue 排序去重）+ `test_opencode_agent.py` 迭代循环组（9 个：follow-up 被追审 / patience 早停 / 新发现重置耐心 / 恶意路径清洗 / 入口点先审 / 无硬文件上限 / trivial 文件永不入审）；`test_l3+test_web` 全量 2444 passed / 0 failed 无回归
-- **待办**: mini 基线跑一轮量化（真实仓库定向收益在 owasp-subset/真实项目上更明显；mini 9 case 文件少，预期 token 持平或略降、FP 持平）
+- **mini 双轮基线（2026-09-06 晚，omen-alpha，默认引擎 semgrep+codeql+agent+ast，conf≥0 口径）**:
+  | run | agent 路径 | TP | FP(safe) | P | R | F1 | token |
+  |---|---|---|---|---|---|---|---|
+  | run_local_omen_codeql（09-05） | 任务池（旧代码） | 9 | 14(8) | 0.391 | 1.000 | 0.562 | 210K |
+  | iterloop_mini（09-06 凌晨，**名不符实**——实际也走任务池，循环未参与） | 任务池 | 9 | 10(—) | 0.474 | 1.000 | 0.643 | 191K |
+  | run_local_iter（09-06） | 任务池（新代码回归验证） | 9 | 14(8) | 0.391 | 1.000 | 0.562 | 164.7K |
+  | run_local_iter_flat（09-06） | **迭代循环**（task_split=false） | 9 | 13(8) | 0.409 | 1.000 | 0.581 | 193.5K |
+  - **结论**: ①召回四连稳 9/9；②FP 落在 agent 运行间波动带内（既有记录 10↔14），循环无 FP 爆炸；③token 同量级。mini 每例仅 2-3 文件，FileSelector 日志显示"2 候选 / 2 入口点"——排序/follow-up/早停的价值在 mini 上结构性无法体现（队列即空），其收益目标本就是真实仓库（凌晨手工实测 1388 候选 / 过滤 113 琐碎 / 49 入口点）
+- **⚠️ 集成缺口（后续工作项）**: 默认 `task_split=True` 走 `_scan_with_tasks` 任务池路径——逐任务 `_analyze_files`（文件清单来自 plan）+ unassigned sweep（`plan.unassigned_files[:sweep_budget]`），**完全不经过** FileSelector/_scan_iterative。即默认配置下扫描真实仓库时新循环不生效，当前仅 `task_split=false` 或计划兜底为空时激活。待办：任务池 sweep 接 FileSelector 排序 + 逐任务 follow-up 追看，或两者组合方案
+- **环境**: celery worker/uvicorn 需重启加载新代码（本轮已重启）；基准登录密码实为 `DvBench#2026`（current-goal 环境备忘旧值 dvbench2026 已修正）；scan 44（java-cmdi，任务池轮）遇网关 500 + agent 600s 超时 → 优雅停止保留部分结果，TP 未受影响（上轮超时管理重做的实战验证）
 
 ## 2026-09-05
 
