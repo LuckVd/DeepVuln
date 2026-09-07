@@ -47,6 +47,10 @@ class LLMResponse:
     finish_reason: str | None = None
     raw_response: dict[str, Any] = field(default_factory=dict)
     latency_seconds: float = 0.0
+    # OpenAI-style tool calls: [{"id": ..., "type": "function",
+    # "function": {"name": ..., "arguments": "<json str>"}}].
+    # None/empty = plain content response.
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 class LLMClient(ABC):

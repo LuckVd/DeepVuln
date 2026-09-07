@@ -556,6 +556,21 @@ class ScriptedLLMClient(LLMClient):
         return await self.complete(messages[-1]["content"] if messages else "", **options)
 
 
+def _agent_finding(file_path: str, vuln_type: str = "sql_injection"):
+    from src.layers.l3_analysis import CodeLocation, FindingType
+    return Finding(
+        id=f"agent-{file_path}",
+        rule_id=vuln_type,
+        type=FindingType.VULNERABILITY,
+        severity=SeverityLevel.HIGH,
+        confidence=0.9,
+        title="测试发现",
+        description="测试",
+        location=CodeLocation(file=file_path, line=3),
+        source="agent",
+    )
+
+
 def _finding_response(vuln_type: str = "sql_injection") -> str:
     return json.dumps({
         "findings": [{
@@ -580,11 +595,14 @@ class TestIterativeScanLoop:
         return tmp_path
 
     @pytest.mark.asyncio
-    async def test_followup_file_gets_audited(self, tmp_path):
-        """LLM-requested follow-ups are validated and re-queued for audit."""
-        # server.py ranks first (risky path signals) and lands in batch 1
-        # together with filler.py; impl.py scores lowest so it is only
-        # audited after the follow-up request re-queues it.
+    async def test_batches_all_audited_via_sessions(self, tmp_path):
+        """Iterative loop consumes FileSelector batches through agent sessions.
+
+        The old follow_up_files re-queue mechanism is gone by design — the
+        session explores natively via read_file. What must hold: every
+        discovered file lands in a session batch, ranked order is respected
+        (server.py first), and session findings flow into the result.
+        """
         (tmp_path / "server.py").write_text(
             "import subprocess\n"
             "def handle(req):\n"
@@ -595,19 +613,25 @@ class TestIterativeScanLoop:
             "def raw_execute(query):\n    return query\n" * 2
         )
 
-        responses = [
-            json.dumps({"findings": [], "follow_up_files": ["impl.py"]}),
-            '{"findings": []}',
-            _finding_response(),
-        ]
-        agent = OpenCodeAgent(llm_client=ScriptedLLMClient(responses), max_concurrent=1)
-        result = await agent.scan(source_path=tmp_path, early_stop_patience=30)
+        agent = OpenCodeAgent(llm_client=MockLLMClient(), max_concurrent=1)
+        audited_batches: list[list[str]] = []
+
+        async def fake_session(task, source_path, language, context, options):
+            audited_batches.append(list(task.files))
+            findings = []
+            if "server.py" in task.files:
+                f = _agent_finding("server.py")
+                findings = [f]
+            return findings, {"session_steps": 2, "session_stop_reason": "submitted"}
+
+        with patch.object(agent, "_audit_task_with_agent", side_effect=fake_session):
+            result = await agent.scan(source_path=tmp_path, early_stop_patience=30)
 
         assert result.success is True
         analyzed = result.raw_output["analyzed_file_paths"]
-        assert "impl.py" in analyzed
-        # impl.py was audited *after* the batch that requested it
-        assert analyzed.index("impl.py") > analyzed.index("server.py")
+        assert set(analyzed) == {"server.py", "filler.py", "impl.py"}
+        # risk ranking: server.py audited first
+        assert analyzed.index("server.py") == 0
         assert any(f.rule_id == "sql_injection" for f in result.findings)
 
     @pytest.mark.asyncio

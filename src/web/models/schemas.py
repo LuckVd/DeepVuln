@@ -221,6 +221,24 @@ class ScanConfig(BaseModel):
             "new findings (0 disables early stop)"
         ),
     )
+    agent_max_steps: int = Field(
+        default=40,
+        ge=4,
+        le=200,
+        description="Agent session: max LLM rounds per audit task (native tool calling)",
+    )
+    agent_token_budget: int = Field(
+        default=150000,
+        ge=10000,
+        le=2000000,
+        description="Agent session: token budget per task (soft landing, then hard stop)",
+    )
+    agent_sweep_chunk: int = Field(
+        default=10,
+        ge=1,
+        le=50,
+        description="Agent session: files per unassigned-sweep session",
+    )
     engine_stop_grace: int = Field(
         default=300,
         ge=30,

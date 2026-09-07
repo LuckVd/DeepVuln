@@ -14,6 +14,7 @@ import httpx
 
 from src.layers.l3_analysis.llm.client import (
     LLMClient,
+    LLMConfigurationError,
     LLMError,
     LLMProvider,
     LLMResponse,
@@ -173,6 +174,14 @@ class OllamaClient(LLMClient):
         Returns:
             LLMResponse containing the generated text.
         """
+        if options.get("tools"):
+            # OllamaClient does not implement native tool calling; the agent
+            # loop degrades to single-round audit on non-OpenAI-compatible
+            # endpoints. Fail loudly instead of silently ignoring the tools.
+            raise LLMConfigurationError(
+                "OllamaClient does not support native function calling "
+                "(tools). Use an OpenAI-compatible endpoint for agent mode."
+            )
         # Use chat API if available, otherwise convert to prompt
         return await self._chat(messages, **options)
 

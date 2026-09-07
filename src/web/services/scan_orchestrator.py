@@ -1441,6 +1441,12 @@ class ScanOrchestrator:
                 "agent_early_stop_patience", 30
             )
             options["entry_files"] = self._entry_file_paths()
+            # Native-tool-calling agent session budgets (real-agent mode)
+            options["agent_max_steps"] = self.config.get("agent_max_steps", 40)
+            options["agent_token_budget"] = self.config.get(
+                "agent_token_budget", 150_000
+            )
+            options["agent_sweep_chunk"] = self.config.get("agent_sweep_chunk", 10)
 
             # IMPORTANT: Pass orchestrator's LLM client to agent engine
             # This ensures token usage is tracked consistently

@@ -11,7 +11,6 @@ import hashlib
 import logging
 import os
 import uuid
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -112,6 +111,20 @@ def _extract_ast_context_cached(file_path_str: str, content_hash: str) -> str | 
     except Exception as e:
         _ast_cache_logger.warning(f"AST context extraction failed for {file_path_str}: {e}")
         return None
+
+
+class _SweepTask:
+    """Duck-typed task for unassigned-sweep chunks (agent-session compatible)."""
+
+    def __init__(self, files: list[str]) -> None:
+        self.task_id = "unassigned-sweep"
+        self.name = "unassigned-sweep"
+        self.module_dir = "."
+        self.files = files
+        self.vulnerability_focus: list[str] = []
+
+    def describe(self) -> str:
+        return f"Unassigned sweep over {len(self.files)} leftover file(s)"
 
 
 class OpenCodeAgent(BaseEngine):
@@ -370,6 +383,7 @@ class OpenCodeAgent(BaseEngine):
                     resume_findings=resume_findings or [],
                     on_task_complete=on_task_complete,
                     task_concurrency=task_concurrency,
+                    options=options,
                 )
 
             # Find files to analyze
@@ -481,9 +495,16 @@ class OpenCodeAgent(BaseEngine):
         resume_findings: list[dict[str, Any]],
         on_task_complete: Any | None,
         task_concurrency: int,
+        options: dict[str, Any] | None = None,
     ) -> ScanResult:
         """Execute the plan as a bounded task pool.
 
+        - Real-agent execution: each task runs one native-tool-calling
+          AgentSession (the LLM reads/greps/traces on its own) instead of a
+          flat per-file single-shot audit. Session failure or a budget-cap
+          exit with zero yield degrades to the historical single-round
+          ``_analyze_files`` for that task, so a scan never comes back
+          emptier than the old engine would have.
         - Per-task focus: each task audits its own file set with its own
           ``vulnerability_focus`` (gate-filtered by the planner).
         - Failure isolation: one failed task is logged and marked ``failed``;
@@ -493,6 +514,7 @@ class OpenCodeAgent(BaseEngine):
         - Bounded volume: the unassigned sweep only consumes the leftover
           ``max_files`` budget, so total files never exceed the flat path.
         """
+        options = options or {}
         all_findings: list[Finding] = []
 
         # Merge partial findings from checkpointed completed tasks (idempotent
@@ -514,15 +536,14 @@ class OpenCodeAgent(BaseEngine):
             async with semaphore:
                 if self.stop_requested:
                     return
-                task_files = [source_path / f for f in task.files]
                 task_context = dict(context)
                 task_context["audit_task"] = task.describe()
-                findings = await self._analyze_files(
-                    files=task_files,
+                findings, session_meta = await self._audit_task_with_agent(
+                    task=task,
                     source_path=source_path,
                     language=language,
-                    vulnerability_focus=task.vulnerability_focus or None,
                     context=task_context,
+                    options=options,
                 )
                 for finding in findings:
                     finding.metadata.setdefault("task_id", task.task_id)
@@ -534,6 +555,7 @@ class OpenCodeAgent(BaseEngine):
                         "status": "completed",
                         "files": len(task.files),
                         "findings": len(findings),
+                        **(session_meta or {}),
                     }
                 )
                 all_findings.extend(findings)
@@ -570,24 +592,51 @@ class OpenCodeAgent(BaseEngine):
         if pending:
             await asyncio.gather(*[_run_one_safe(t) for t in pending])
 
-        # Unassigned sweep: leftover budget only, generic focus. Skipped when
-        # a cooperative stop was requested mid-pool.
+        # Unassigned sweep: leftover budget only, generic focus, chunked into
+        # agent sessions. Skipped when a cooperative stop hit mid-pool.
         files_in_tasks = sum(s["files"] for s in task_stats if s["status"] == "completed")
         sweep_budget = max(0, self.max_files - files_in_tasks)
         sweep_files = [] if self.stop_requested else [
             source_path / f for f in plan.unassigned_files
         ][:sweep_budget]
         if sweep_files:
-            sweep_findings = await self._analyze_files(
-                files=sweep_files,
-                source_path=source_path,
-                language=language,
-                vulnerability_focus=None,
-                context=context,
+            chunk_size = max(1, int(options.get("agent_sweep_chunk", 10) or 10))
+            rels = [f.relative_to(source_path).as_posix() for f in sweep_files]
+            sweep_sessions = min(
+                len(rels), (len(rels) + chunk_size - 1) // chunk_size
             )
-            for finding in sweep_findings:
-                finding.metadata.setdefault("task_id", "unassigned-sweep")
-            all_findings.extend(sweep_findings)
+            sweep_meta: dict[str, Any] = {}
+            for i in range(0, len(rels), chunk_size):
+                if self.stop_requested:
+                    break
+                chunk = rels[i:i + chunk_size]
+                findings, meta = await self._audit_task_with_agent(
+                    task=_SweepTask(files=chunk),
+                    source_path=source_path,
+                    language=language,
+                    context=context,
+                    options=options,
+                )
+                for finding in findings:
+                    finding.metadata.setdefault("task_id", "unassigned-sweep")
+                all_findings.extend(findings)
+                for k, v in (meta or {}).items():
+                    if isinstance(v, (int, float)):
+                        sweep_meta[k] = sweep_meta.get(k, 0) + v
+            sweep_meta["sessions"] = sweep_sessions
+            task_stats.append(
+                {
+                    "task_id": "unassigned-sweep",
+                    "name": "unassigned-sweep",
+                    "status": "completed",
+                    "files": len(sweep_files),
+                    "findings": sum(
+                        1 for f in all_findings
+                        if f.metadata.get("task_id") == "unassigned-sweep"
+                    ),
+                    **sweep_meta,
+                }
+            )
 
         if severity_filter:
             all_findings = [f for f in all_findings if f.severity in severity_filter]
@@ -649,16 +698,17 @@ class OpenCodeAgent(BaseEngine):
         severity_filter: list | None,
         options: dict[str, Any],
     ) -> ScanResult:
-        """Risk-ranked, follow-up-driven audit loop (replaces flat file list).
+        """Risk-ranked, session-per-batch audit loop (replaces flat file list).
 
         The queue starts fully ranked by FileSelector (entry points first,
         then reference-graph PageRank and risk signals) and never truncates.
-        Each audited file may yield ``follow_up_files`` from the LLM — files
-        it needs to see to confirm or refute a suspicion — which are pushed
-        back into the queue with a decayed priority. The loop ends when the
-        queue drains, the early-stop patience is exhausted (consecutive files
-        with no new findings), a cooperative stop is requested, or the engine
-        timeout fires.
+        Batches are consumed by native-tool-calling AgentSessions — the LLM
+        explores the repo on its own (read_file/grep/call chains), so the old
+        ``follow_up_files`` requeue mechanism is obsolete here: exploration
+        now happens inside the session. The loop ends when the queue drains,
+        the early-stop patience is exhausted (consecutive files with no new
+        findings), a cooperative stop is requested, or the engine timeout
+        fires.
         """
         from src.layers.l3_analysis.engines.file_selector import FileSelector, FollowUpQueue
 
@@ -681,8 +731,6 @@ class OpenCodeAgent(BaseEngine):
 
         batch_size = max(1, self.max_concurrent) * 2
         patience = max(0, int(options.get("early_stop_patience", 30) or 0))
-        followup_cap_per_file = 5
-        followup_spawned: dict[str, int] = defaultdict(int)
 
         processed: set[Path] = set()
         analyzed_order: list[Path] = []
@@ -692,18 +740,16 @@ class OpenCodeAgent(BaseEngine):
 
         while queue and not self.stop_requested:
             batch = queue.pop_batch(batch_size)
-            followup_map: dict[str, list[str]] = {}
-            findings = await self._analyze_files(
-                files=[path for path, _ in batch],
+            batch_rels = [p.relative_to(source_path).as_posix() for p, _ in batch]
+            findings, _meta = await self._audit_task_with_agent(
+                task=_SweepTask(files=batch_rels),
                 source_path=source_path,
                 language=language,
-                vulnerability_focus=vulnerability_focus,
                 context=context,
-                collect_followups=followup_map,
+                options=options,
             )
             all_findings.extend(findings)
 
-            batch_scores = dict(batch)
             for path, _ in batch:
                 processed.add(path)
                 analyzed_order.append(path)
@@ -720,28 +766,6 @@ class OpenCodeAgent(BaseEngine):
                     f"file(s) without new findings (patience={patience})"
                 )
                 break
-
-            # LLM-requested follow-ups: validate, weight, re-queue.
-            pushes: list[tuple[Path, float]] = []
-            for parent_rel, fu_rels in followup_map.items():
-                parent_path = source_path / parent_rel
-                parent_score = batch_scores.get(parent_path)
-                if parent_score is None:
-                    parent_score = max(
-                        (s for p, s in batch if p == parent_path), default=0.0
-                    )
-                for rel in fu_rels:
-                    if followup_spawned[parent_rel] >= followup_cap_per_file:
-                        break
-                    target = self._resolve_followup(source_path, rel)
-                    if target is None or queue.seen(target) or target in processed:
-                        continue
-                    followup_spawned[parent_rel] += 1
-                    pushes.append(
-                        (target, max(parent_score * 0.9, 60.0))
-                    )
-            if pushes:
-                queue.push_batch(pushes)
 
         if severity_filter:
             all_findings = [
@@ -771,23 +795,132 @@ class OpenCodeAgent(BaseEngine):
             },
         )
 
-    def _resolve_followup(self, source_path: Path, rel: str) -> Path | None:
-        """Validate an LLM-requested follow-up path; None when untrustworthy."""
-        rel = (rel or "").strip().replace("\\", "/")
-        if not rel or rel.startswith(("/", "~")) or ".." in rel.split("/"):
-            return None
+    def _convert_agent_session_result(
+        self,
+        session_result: Any,
+        source_path: Path,
+        fallback_file: str,
+    ) -> list[Finding]:
+        """Convert an AgentSessionResult's raw dicts into Finding objects."""
+        findings: list[Finding] = []
+        for item in session_result.findings:
+            file_rel = str(item.get("file") or fallback_file).replace("\\", "/")
+            if Path(file_rel).is_absolute():
+                try:
+                    file_rel = Path(file_rel).resolve().relative_to(
+                        source_path.resolve()
+                    ).as_posix()
+                except (ValueError, OSError):
+                    file_rel = fallback_file
+            finding = self._convert_to_finding(
+                item=item, file_path=file_rel, source_path=source_path
+            )
+            if finding:
+                if session_result.summary:
+                    finding.metadata.setdefault("summary", session_result.summary)
+                if session_result.security_score is not None:
+                    finding.metadata.setdefault(
+                        "security_score", session_result.security_score
+                    )
+                findings.append(finding)
+        for item in session_result.suspicious_code:
+            finding = self._convert_suspicious_to_finding(
+                item=item, file_path=fallback_file, source_path=source_path
+            )
+            if finding:
+                findings.append(finding)
+                self.logger.info(
+                    f"Found suspicious code in {fallback_file}: "
+                    f"{item.get('why_suspicious', 'unknown')}"
+                )
+        return findings
+
+    async def _audit_task_with_agent(
+        self,
+        task: Any,
+        source_path: Path,
+        language: str | None,
+        context: dict[str, Any],
+        options: dict[str, Any],
+    ) -> tuple[list[Finding], dict[str, Any]]:
+        """Audit one task via a native-tool-calling AgentSession.
+
+        Returns (findings, session_meta). Degrades to the historical
+        single-round per-file audit when the session errors out or exits on
+        a budget cap with zero yield — a submitted empty result is a valid
+        "no vulnerabilities" verdict and is trusted as-is.
+        """
+        from src.layers.l3_analysis.engines.agent_session import (
+            AgentSession,
+            build_task_brief,
+        )
+
+        focus = list(task.vulnerability_focus or []) or None
+        brief = build_task_brief(
+            task_name=task.name,
+            module_dir=getattr(task, "module_dir", ".") or ".",
+            files=list(task.files),
+            vulnerability_focus=focus,
+            language=language,
+            framework=(context or {}).get("framework"),
+        )
+        session = AgentSession(
+            source_path=source_path,
+            llm=self.llm,
+            task_brief=brief,
+            llm_manager=self._llm_manager,
+            cpg_provider=getattr(self, "cpg_provider", None),
+            max_steps=int(options.get("agent_max_steps", 40) or 40),
+            token_budget=int(options.get("agent_token_budget", 150_000) or 150_000),
+            logger=self.logger,
+            stop_check=lambda: self.stop_requested,
+        )
+
+        fallback_files = [source_path / f for f in task.files]
+        meta: dict[str, Any] = {}
         try:
-            candidate = (source_path / rel).resolve()
-            candidate.relative_to(source_path.resolve())
-        except (ValueError, OSError):
-            return None
-        if not candidate.is_file():
-            return None
-        if candidate.suffix.lower() not in ANALYZABLE_EXTENSIONS:
-            return None
-        if self._should_skip_file(candidate, source_path):
-            return None
-        return candidate
+            sr = await session.run()
+            meta = {
+                "session_steps": sr.steps,
+                "session_tokens": sr.tokens,
+                "session_tools": sr.tool_calls,
+                "session_stop_reason": sr.stop_reason,
+            }
+            findings = self._convert_agent_session_result(
+                sr, source_path,
+                fallback_file=task.files[0] if task.files else ".",
+            )
+            budget_capped = sr.stop_reason in ("step_cap", "token_cap")
+            if budget_capped and not findings and fallback_files:
+                self.logger.warning(
+                    f"AgentSession for {task.task_id} hit {sr.stop_reason} with "
+                    f"zero yield — degrading to single-round audit"
+                )
+                findings = await self._analyze_files(
+                    files=fallback_files,
+                    source_path=source_path,
+                    language=language,
+                    vulnerability_focus=focus,
+                    context=context,
+                )
+                meta["degraded_to_single_round"] = True
+            self._total_tokens += sr.tokens
+            self._files_processed += len(task.files)
+            return findings, meta
+        except Exception as e:  # noqa: BLE001 — degrade rather than fail the task
+            self.logger.warning(
+                f"AgentSession for {task.task_id} failed ({type(e).__name__}: {e}) "
+                f"— degrading to single-round audit"
+            )
+            findings = await self._analyze_files(
+                files=fallback_files,
+                source_path=source_path,
+                language=language,
+                vulnerability_focus=focus,
+                context=context,
+            )
+            self._files_processed += len(task.files)
+            return findings, {"degraded_to_single_round": True, "session_error": str(e)}
 
     def _detect_language(self, source_path: Path) -> str | None:
         """Detect the primary programming language of a project."""

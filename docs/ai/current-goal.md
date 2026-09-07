@@ -9,9 +9,23 @@
 
 ---
 
+## 🆕 2026-09-08 会话产出 — Agent 引擎真 Agent 化（原生 function calling）✅ mini 验证 F1 0.562→0.720
+
+- **交付**（详见 change-log 2026-09-08）: LLM 客户端原生 tool calling（tools/tool_calls + 网关新要求 x-opencode-session 头）；`AgentSession` 六工具多轮审计会话（read_file/grep/list_dir/get_call_chain/get_attack_paths/submit_findings，路径安全+双预算保险丝+历史压缩）；任务池与迭代路径全部切换为会话执行，单轮降级保底；配置 agent_max_steps/agent_token_budget/agent_sweep_chunk
+- **mini 基准（run_agent_native）**: **TP9 / FP7(safe:4) / P 0.562 / R 1.0 / F1 0.720**（vs 单轮基线 FP 14→7、P +44%、F1 +28%、token 229.5K +39%）；零降级、每任务 3-5 轮正常交卷；agent 侧 FP 从 4-5 个压到 2 个，残余主源全在 semgrep/codeql 通用规则
+- **测试**: 新增 23 个（会话/工具安全/降级）；全量 **2467 passed / 0 failed**
+- **下一步优先级**:
+  1. 真实大仓验证（1388 文件仓跑一轮，看预算硬闸与 token 曲线）
+  2. **N3** 残余 FP 校准——焦点已明确转移到 semgrep/codeql 通用污点规则（agent 侧已不是主源）
+  3. N2 owasp-subset 150 例泛化（pom.xml 包装让 Java 吃 CodeQL）
+  4. 观察项维持：Finding.status pending vs conditional；omen 大仓上 max_steps/token_budget 调参
+
+---
+
 ## 🆕 2026-09-06 会话产出 — Agent 迭代审计循环（FileSelector + follow_up_files）✅ 已验证
 
 - **交付**（`1f177bc`）: agent 引擎文件选择重做——`FileSelector` 琐碎过滤 + 确定性风险排序（入口点/PageRank/风险信号）替代"体积升序截断 max_files"；迭代循环支持 LLM `follow_up_files` 追看（路径校验 + 衰减优先级回队）+ 连续无发现早停（`agent_early_stop_patience`，默认 30）；orchestrator 把 L1 攻击面入口点喂给 agent
+  - ✅ **下述"任务池集成缺口"已于 2026-09-08 真 Agent 化时解决**（任务池与迭代路径统一为 AgentSession 会话执行，follow_up_files 机制被原生探索取代退役）
 - **测试**: test_file_selector 21 个 + test_opencode_agent 迭代循环 9 个；test_l3+test_web 全量 **2444 passed / 0 failed**
 - **mini 验证（双轮，详见 change-log 2026-09-06）**: 任务池路径回归轮 TP9/FP14/F1 0.562/164.7K；迭代循环轮（task_split=false）TP9/FP13/F1 0.581/193.5K——召回四连稳 9/9，FP 在 agent 波动带内，循环端到端无回归。mini 太小（每例 2-3 文件），循环收益要在真实仓库体现（手工实测 1388 候选/过滤 113 琐碎/49 入口点）
 - **⚠️ 下一步优先级更新**:

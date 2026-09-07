@@ -182,6 +182,11 @@ class OpenAIClient(LLMClient):
             if self.organization:
                 headers["OpenAI-Organization"] = self.organization
 
+            # opencode zen gateway routing requirement (2026-09): requests
+            # without a session id are rejected with 400 MissingSessionID.
+            # Other OpenAI-compatible providers ignore unknown headers.
+            headers["x-opencode-session"] = f"deepvuln-{self.model}"
+
             self._client = httpx.AsyncClient(
                 headers=headers,
                 timeout=self.timeout,
@@ -260,8 +265,14 @@ class OpenAIClient(LLMClient):
         if not self.is_azure:
             body["model"] = self.model
 
-        # Request JSON-only output when json_mode is enabled
-        if self.json_mode:
+        # Native function calling: tools/tool_choice passthrough. json_mode
+        # is skipped when tools are present — most providers reject the
+        # combination (forced JSON and tool choice are mutually exclusive).
+        tools = options.get("tools")
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = options.get("tool_choice", "auto")
+        elif self.json_mode:
             body["response_format"] = {"type": "json_object"}
 
         # Add optional parameters
@@ -472,6 +483,16 @@ class OpenAIClient(LLMClient):
                 content = message.get("reasoning_content", "")
             finish_reason = choice.get("finish_reason")
 
+            # Native function calling: agent-step responses carry the action
+            # in tool_calls with empty content — that is a normal outcome,
+            # not an empty-response error.
+            tool_calls = message.get("tool_calls") or None
+            if tool_calls:
+                tool_calls = [
+                    tc for tc in tool_calls
+                    if isinstance(tc, dict) and tc.get("function", {}).get("name")
+                ] or None
+
             # Extract usage
             usage_data = data.get("usage", {})
 
@@ -495,8 +516,13 @@ class OpenAIClient(LLMClient):
                 total_tokens=total_tokens,
             )
 
-            # Check for empty response (but not truncated - truncated may have valid content)
-            if (not content or not content.strip()) and finish_reason != "length":
+            # Check for empty response (but not truncated - truncated may have valid content).
+            # A tool-call step legitimately has no content.
+            if (
+                (not content or not content.strip())
+                and not tool_calls
+                and finish_reason != "length"
+            ):
                 raise LLMEmptyResponseError(
                     prompt_preview=None,  # Prompt not available here
                     context={
@@ -542,6 +568,7 @@ class OpenAIClient(LLMClient):
                 finish_reason=finish_reason,
                 raw_response=data,
                 latency_seconds=latency,
+                tool_calls=tool_calls,
             )
 
         except (KeyError, IndexError, TypeError) as e:

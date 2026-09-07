@@ -1,5 +1,45 @@
 # Change Log
 
+## 2026-09-08
+
+### Agent 引擎真 Agent 化 — 原生 function calling 多轮审计会话（替换默认执行模式）✅
+
+- **决议**: 三项用户决策——原生 function calling（非文本协议）/ 任务级 session / 直接替换默认（单轮审计保留为降级路径）
+- **第 0 步网关冒烟（GO）**: `scripts/smoke_tool_calling.py` 裸 httpx 验证 opencode 网关 + omen-alpha 完整支持 tools/tool_choice/tool_calls/role:"tool" 回传；**顺带发现网关新要求 `x-opencode-session` 头**（2026-09-07 起，缺头 400 MissingSessionID——不加的话现有扫描也会挂）
+- **LLM 客户端升级**（`openai_client.py` / `client.py` / `ollama_client.py`）:
+  - `LLMResponse.tool_calls` 字段（openai 格式）；`_parse_response` 解析 tool_calls，**空 content + tool_calls 不再抛 LLMEmptyResponseError**（agent 步骤响应的正常形态）
+  - `complete_with_messages` options 透传 `tools`/`tool_choice`；传 tools 时跳过 `response_format`（互斥）
+  - httpx 默认头注入 `x-opencode-session: deepvuln-<model>`（其他 provider 忽略未知头，无害）
+  - Ollama 传 tools 明确抛 LLMConfigurationError（仅 OpenAI 兼容端点支持）
+- **AgentSession 核心模块**（新 `src/layers/l3_analysis/engines/agent_session.py`）:
+  - **6 工具**: read_file（行窗口/64KB/路径校验）/ grep（正则/50 条上限/跳过垃圾目录）/ list_dir / get_call_chain（复用 ContextBuilder）/ get_attack_paths（复用 CPG）/ submit_findings（显式交卷）
+  - **路径安全**: resolve 后必须落在 source_path 内，拒绝 `..`/绝对路径逃逸/symlink 逃逸
+  - **花钱保险丝**: max_steps（默认 40）+ token_budget（默认 150K）双闸；80% 预算或临近步数上限时注入"立即交卷"软着陆提醒，+3 轮宽限后硬停保留部分结果；`stop_check` 接引擎协作停止
+  - **历史压缩**: 工具结果源头截断；累计超 240K 字符时最老的工具结果替换为"[省略]"
+  - 429 传播给并发管理器自适应；其他 LLM 错误每轮重试 1 次后会话级抛出
+  - 纯文本响应兜底解析（单文件 JSON schema 兼容）→ content_fallback 终止
+- **任务池接入**（`opencode_agent.py`）:
+  - `_run_one`: `_analyze_files` → `_audit_task_with_agent`（每任务一个 AgentSession，per-task focus 进 brief）
+  - **降级**: 会话异常 或 step_cap/token_cap 零产出 → 回退单轮 `_analyze_files`（保证不出空结果）；**submitted 空数组是合法"无漏洞"结论，不降级**；"stopped"（引擎超时）不降级（不浪费宽限期）
+  - unassigned sweep: 按 `agent_sweep_chunk`（默认 10）切伪任务会话，max_files 总闸不变
+  - 迭代路径（task_split=false）同改：FileSelector 排序分批 → 会话；**follow_up_files 机制退役**（read_file 即原生探索），相关死代码（_resolve_followup/重入队）清除
+  - raw_output.task_summary 增每任务 session_steps/session_tokens/session_tools/session_stop_reason/degraded 标记
+- **配置**（`schemas.py` + 编排透传）: `agent_max_steps=40` / `agent_token_budget=150000` / `agent_sweep_chunk=10`
+- **Prompt**: `build_agent_system_prompt()`（复用单文件审计的专长/漏洞模式/攻击者视角段 + 工具使用纪律 + submit_findings 条目 schema）；`build_task_brief()` 构造任务简报（模块/focus/文件清单/自主探索指引）
+- **测试**: 新增 `test_agent_session.py` 23 个（client tools 三件套 / ToolBox 安全 8 个 / 会话循环 7 个：happy path/content fallback/step cap 软着陆/token cap 硬停/协作停止/错误传播/历史压缩 / 任务池集成 5 个：findings 打标/sweep 分块/异常降级/预算零产出降级/空结论信任）；重写 1 个过时 follow-up 测试为分批契约；`test_l3+test_web` 全量 **2467 passed / 0 failed**
+- **mini 基准（run_agent_native，默认引擎含 CodeQL，agent_timeout=1200）**:
+
+  | run | 模式 | TP | FP(safe) | P | R | F1 | token |
+  |---|---|---|---|---|---|---|---|
+  | run_local_omen_codeql（09-05） | 单轮 | 9 | 14(8) | 0.391 | 1.000 | 0.562 | 210K |
+  | run_local_iter（09-06） | 单轮 | 9 | 14(8) | 0.391 | 1.000 | 0.562 | 164.7K |
+  | **run_agent_native（09-08）** | **真 agent** | **9** | **7(4)** | **0.562** | **1.000** | **0.720** | **229.5K** |
+
+  - **FP 减半**（14→7，safe-FP 8→4），P +44%，F1 +28%，R 恒 1.0；token 仅 +39%（vs 09-05 基线）/ 比 09-06 轮 +39%
+  - **会话行为健康**: 全程零降级；每任务 3-5 轮 / 5-7 次工具 / 9-17K token，全部正常交卷；单扫描 46-163s（多数比旧单轮的 134-206s 还快——不再逐文件盲扫）
+  - **FP 构成质变**: 7 个 FP 中 agent 仅 2（1 个 info 级 code_injection + 1 个 conf 0.6 info_disclosure），其余 5 个全为 semgrep/ast/codeql 通用规则——**agent 侧跨类型误报从历史 4-5 个压到 2 个**（探索确认后不再乱报），残余 FP 主源完全转到 N3 方向
+- **遗留/后续**: ① 残余 FP 集中在 semgrep/codeql 通用污点规则（N3 校准方向不变）；② 真实大仓验证（1388 文件仓）待跑——预算硬闸的实战表现；③ omen-alpha 会话轮次集中在 3-5 轮，max_steps=40 对 mini 偏宽松，大仓上可能需要调
+
 ## 2026-09-06
 
 ### Agent 引擎文件选择重做 — 风险排序迭代审计循环（FileSelector + follow_up_files + early stop）✅
