@@ -9,6 +9,22 @@
 
 ---
 
+## 🆕 2026-09-08 会话产出（二）— 全项目深度审查 + 审计修复第一批（P0/P1 八项）✅ 3254 passed
+
+- **审查报告**: `docs/ai/audit-2026-09-08-full-project-review.md`（6 通道并行深查：引擎/裁决链路/L1+编排/Web 平台安全/规则与提示词/基准方法论；关键 P0/P1 全部人工复核属实；总判断——裁决层设计出色、检测地基偏薄、工程收尾留有大量断点）
+- **本批修复 8 项**（详见 change-log 2026-09-08 第二条）: ① exploitable 状态映射缺失（落库 pending）② zip source_type 路径旁路（任意目录扫描+外泄）③ LLM 去重未覆盖 finding 静默丢失 ④ submit_findings 畸形参数被当"无漏洞"结论 ⑤ CPG 证据挂接行号解析恒失败 ⑥ suspicious_code 定位错位 ⑦ 裁决 Rule 3 证据门（EXPLOITABLE 需 dataflow_backed）⑧ .env 入 Docker 镜像
+- **测试**: 新增 33 个回归测试；全量 **3254 passed / 0 failed / 6 skipped**（修复前 3220/1 failed）
+- **审查确认但未在本批修复的架构性大项**（按优先级）:
+  1. **worker 沙箱化**（恶意仓库构建 = worker RCE：mvnw/gradlew/pip install；executor 对复合命令还有 shell 回退）——根本项
+  2. **死资产接线**: WooYun 1.2 万行知识库零引用 / SCA+CVE 子系统未接流水线 / 本地 semgrep 规则死资产 / CodeQL 多语言+queries 参数损坏
+  3. **攻击面 coverage 矩阵 + gate 负证据条件化**（Django 等框架探测缺口 → 整类漏洞被门控清除）
+  4. **大仓可用性**: L1/agent 工具同步阻塞事件循环、TaskPlanner >666 文件静默退化、AST 引擎不排 node_modules
+  5. 置信度体系统一（CodeQL 恒 0.85 / AST 恒 0.8 / semgrep 缺省 0.8>LOW 0.5）
+  6. 平台安全次级项: git ref 注入、zip symlink/炸弹、LLM base_url SSRF、默认 admin/deepvuln+限流关闭、CSV 公式注入
+  7. 基准可信度: README 口径混排、9 例噪声带、TP 封顶把引擎相互印证记 FP、owasp-subset 从未运行
+
+---
+
 ## 🆕 2026-09-08 会话产出 — Agent 引擎真 Agent 化（原生 function calling）✅ mini 验证 F1 0.562→0.720
 
 - **交付**（详见 change-log 2026-09-08）: LLM 客户端原生 tool calling（tools/tool_calls + 网关新要求 x-opencode-session 头）；`AgentSession` 六工具多轮审计会话（read_file/grep/list_dir/get_call_chain/get_attack_paths/submit_findings，路径安全+双预算保险丝+历史压缩）；任务池与迭代路径全部切换为会话执行，单轮降级保底；配置 agent_max_steps/agent_token_budget/agent_sweep_chunk

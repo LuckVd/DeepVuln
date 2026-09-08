@@ -32,10 +32,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.core.logger.logger import get_logger
-
 # P6-17: Cluster-based deduplication
 from pydantic import BaseModel
+
+from src.core.logger.logger import get_logger
 
 
 @dataclass
@@ -950,7 +950,6 @@ class ClusterBasedDeduplicator:
             prompt = self._build_dedup_prompt(cluster)
 
             # Call LLM directly in async context
-            from src.layers.l3_analysis.llm.client import LLMError
 
             response = await self.llm_client.complete(
                 prompt=prompt,
@@ -1092,9 +1091,10 @@ class ClusterBasedDeduplicator:
         Returns:
             LLMClusterResult with keep/remove lists.
         """
-        from src.core.utils.json_parser import robust_json_loads, JSONParseError
         import json
         import re
+
+        from src.core.utils.json_parser import JSONParseError, robust_json_loads
 
         try:
             # Log raw response for debugging
@@ -1164,6 +1164,11 @@ class ClusterBasedDeduplicator:
             keep: list[Any] = []
             removed: list[Any] = []
             reasons: list[str] = []
+            # Audit 2026-09-08 fix: track which findings the LLM's groups
+            # actually covered. A response whose groups omit some indices
+            # used to make those findings vanish — neither kept nor removed,
+            # not even counted. They must be preserved.
+            covered: set[int] = set()
 
             for group in groups:
                 indices = group.get("indices", [])
@@ -1173,8 +1178,12 @@ class ClusterBasedDeduplicator:
                 reason = group.get("reason", "")
                 reasons.append(reason)
 
-                # Sort by final_score, keep the best one
-                group_findings = [findings[i] for i in indices if i < len(findings)]
+                # Sort by final_score, keep the best one.
+                # 0 <= i bound: negative indices would silently alias the
+                # tail of the list via Python indexing.
+                valid_indices = [i for i in indices if 0 <= i < len(findings)]
+                covered.update(valid_indices)
+                group_findings = [findings[i] for i in valid_indices]
 
                 if group_findings:
                     group_findings.sort(
@@ -1224,7 +1233,24 @@ class ClusterBasedDeduplicator:
 
                             keep[-1].merged_findings.append(merged_info)
 
-                        keep[-1].duplicate_count = len(group_findings) - 1
+                        # Accumulate (not overwrite) — the kept finding may
+                        # already carry duplicates from a previous group or
+                        # from merge_findings upstream.
+                        keep[-1].duplicate_count = (
+                            getattr(keep[-1], "duplicate_count", 0) or 0
+                        ) + (len(group_findings) - 1)
+
+            # Preserve findings the LLM did not assign to any group —
+            # "not grouped" must mean "kept", never "dropped".
+            uncovered = [
+                f for idx, f in enumerate(findings) if idx not in covered
+            ]
+            if uncovered:
+                self.logger.warning(
+                    f"LLM dedup groups covered {len(covered)}/{len(findings)} "
+                    f"findings; preserving {len(uncovered)} ungrouped findings"
+                )
+                keep.extend(uncovered)
 
             # Build reasoning string with analysis
             reasoning_parts = []

@@ -802,9 +802,9 @@ class OpenCodeAgent(BaseEngine):
         fallback_file: str,
     ) -> list[Finding]:
         """Convert an AgentSessionResult's raw dicts into Finding objects."""
-        findings: list[Finding] = []
-        for item in session_result.findings:
-            file_rel = str(item.get("file") or fallback_file).replace("\\", "/")
+
+        def _normalize_rel(item_file: Any) -> str:
+            file_rel = str(item_file or fallback_file).replace("\\", "/")
             if Path(file_rel).is_absolute():
                 try:
                     file_rel = Path(file_rel).resolve().relative_to(
@@ -812,6 +812,11 @@ class OpenCodeAgent(BaseEngine):
                     ).as_posix()
                 except (ValueError, OSError):
                     file_rel = fallback_file
+            return file_rel
+
+        findings: list[Finding] = []
+        for item in session_result.findings:
+            file_rel = _normalize_rel(item.get("file"))
             finding = self._convert_to_finding(
                 item=item, file_path=file_rel, source_path=source_path
             )
@@ -824,13 +829,18 @@ class OpenCodeAgent(BaseEngine):
                     )
                 findings.append(finding)
         for item in session_result.suspicious_code:
+            # Audit 2026-09-08 fix: every suspicious item used to be located
+            # at fallback_file (task.files[0]); an item found in file B was
+            # recorded under file A. File resolution now happens inside
+            # _convert_suspicious_to_finding (item["file"] > location file
+            # part > fallback).
             finding = self._convert_suspicious_to_finding(
                 item=item, file_path=fallback_file, source_path=source_path
             )
             if finding:
                 findings.append(finding)
                 self.logger.info(
-                    f"Found suspicious code in {fallback_file}: "
+                    f"Found suspicious code in {finding.location.file}: "
                     f"{item.get('why_suspicious', 'unknown')}"
                 )
         return findings
@@ -1414,21 +1424,35 @@ class OpenCodeAgent(BaseEngine):
         for manual review.
         """
         try:
-            # Parse location (format: "file.py:45" or just line number)
-            location_str = item.get("location", f"{file_path}:1")
+            # Line comes from the location string ("file.py:45" or "45").
+            location_str = str(item.get("location") or "")
             if ":" in location_str:
-                parts = location_str.rsplit(":", 1)
-                loc_file = parts[0] if parts[0] else file_path
                 try:
-                    line = int(parts[1])
+                    line = int(location_str.rsplit(":", 1)[1])
                 except ValueError:
                     line = 1
             else:
-                loc_file = file_path
                 try:
                     line = int(location_str)
                 except ValueError:
                     line = 1
+
+            # File precedence (audit 2026-09-08): the item's own "file" field
+            # (agent-session schema) > the location string's file part > the
+            # audited file (file_path param). Previously everything collapsed
+            # onto the caller's file_path, so an item found in file B during a
+            # task starting at file A was recorded under A.
+            raw_file = item.get("file")
+            if not raw_file and ":" in location_str:
+                raw_file = location_str.rsplit(":", 1)[0]
+            loc_file = str(raw_file or file_path).replace("\\", "/")
+            if Path(loc_file).is_absolute():
+                try:
+                    loc_file = Path(loc_file).resolve().relative_to(
+                        source_path.resolve()
+                    ).as_posix()
+                except (ValueError, OSError):
+                    loc_file = file_path
 
             # Create location
             location = CodeLocation(
@@ -1561,12 +1585,21 @@ class OpenCodeAgent(BaseEngine):
             # Check if any node in the path matches the finding line
             line_match_score = 0
             for node_id in path.path:
-                # Extract line number from node ID
-                # Format: "cpg:ast:file:line:type" or "cpg:call:file:line:type"
+                # Extract line number from node ID.
+                # Formats: "cpg:ast:{file}:{line}:{type}" /
+                # "cpg:call:{file}:{line}:{name}" (cpg/models.py:162,197) —
+                # the file segment may itself contain ':' on some platforms,
+                # so parse from the END. CFG block ids ("cfg:{file}:{fn}:block{i}")
+                # have a function name at parts[-2] and fail int() — skipped,
+                # same as before.
+                # Audit 2026-09-08 fix: this previously read parts[2], which
+                # is the FILE segment — int() always failed and every path
+                # scored line_match=0, so findings were attached to
+                # essentially arbitrary "dataflow evidence".
                 parts = node_id.split(":")
                 if len(parts) >= 3:
                     try:
-                        node_line = int(parts[2])
+                        node_line = int(parts[-2])
                         # Higher score for exact line match
                         if node_line == finding_line:
                             line_match_score += 10

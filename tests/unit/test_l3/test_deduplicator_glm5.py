@@ -175,6 +175,6 @@ I hope this helps.'''
         result = deduplicator._parse_llm_response(findings, response)
 
         assert result is not None
-        assert len(result.keep) == 0
-        # When no groups specified, keep all findings (default behavior)
-        # or remove all depending on implementation
+        # Audit 2026-09-08: "no groups" must mean "no duplicates found",
+        # never "drop everything" — ungrouped findings are preserved.
+        assert len(result.keep) == 2

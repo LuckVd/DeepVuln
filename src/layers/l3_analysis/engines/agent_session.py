@@ -24,9 +24,10 @@ Design notes:
 
 import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from src.core.exceptions.llm import LLMError, LLMRateLimitError
 from src.core.logger.logger import get_logger
@@ -458,6 +459,21 @@ class AgentSession:
                     fn = tc["function"]
                     name = fn.get("name", "")
                     args = self._parse_args(fn.get("arguments", "{}"))
+                    if args is None:
+                        # Malformed JSON arguments must never be executed or
+                        # (for submit_findings) trusted as an empty
+                        # submission — a parse failure used to end the
+                        # session as "submitted 0 findings", i.e. a silent
+                        # false-negative verdict. Feed the error back instead.
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", ""),
+                            "content": (
+                                "错误：工具参数不是合法 JSON，未执行。"
+                                "请用有效的 JSON 参数重新调用。"
+                            ),
+                        })
+                        continue
                     if name == "submit_findings":
                         self._merge_submission(result, args)
                         submitted = True
@@ -531,12 +547,18 @@ class AgentSession:
         raise last_error  # type: ignore[misc]
 
     @staticmethod
-    def _parse_args(raw: str) -> dict[str, Any]:
+    def _parse_args(raw: str) -> dict[str, Any] | None:
+        """Parse tool-call arguments.
+
+        Returns ``None`` when the payload is not valid JSON (the caller must
+        feed an error back to the model), a dict otherwise — an empty dict
+        means the model legitimately submitted/concluded with nothing.
+        """
         try:
             data = robust_json_loads(raw)
-            return data if isinstance(data, dict) else {}
         except Exception:  # noqa: BLE001 — malformed args feed back as errors
-            return {}
+            return None
+        return data if isinstance(data, dict) else None
 
     def _merge_submission(self, result: AgentSessionResult, args: dict[str, Any]) -> None:
         for item in args.get("findings") or []:

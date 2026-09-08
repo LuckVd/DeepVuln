@@ -51,12 +51,52 @@ class TestLocalSourcePathValidation:
 
     def test_zip_source_skips_local_validation(self):
         # ZIP scans store the archive path with source_type=zip; the local
-        # validator must not reject them.
-        s = ScanCreate(
-            name="t", source_type="zip",
-            source_path="/opt/pro/DeepVuln/uploads/abc.zip", scan_type="full",
-        )
-        assert s.source_type == "zip"
+        # validator must not apply its directory rules to them.
+        import tempfile
+        import zipfile
+
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp:
+            with zipfile.ZipFile(tmp, "w") as zf:
+                zf.writestr("a.py", "print('hi')")
+            zip_path = tmp.name
+        try:
+            s = ScanCreate(
+                name="t", source_type="zip",
+                source_path=zip_path, scan_type="full",
+            )
+            assert s.source_type == "zip"
+        finally:
+            Path(zip_path).unlink(missing_ok=True)
+
+
+class TestZipSourcePathValidation:
+    """Audit 2026-09-08 fix: source_type=zip with a plain directory bypassed
+    every path check and made the orchestrator scan arbitrary server paths
+    (e.g. /app — the platform's own source + .env)."""
+
+    def test_denies_zip_type_with_directory(self):
+        # The exact bypass from the audit: /app (or any dir) as zip source.
+        with pytest.raises(Exception) as exc:
+            ScanCreate(
+                name="t", source_type="zip",
+                source_path=str(REPO_ROOT), scan_type="full",
+            )
+        assert ".zip" in str(exc.value)
+
+    def test_denies_zip_type_with_non_zip_suffix(self):
+        with pytest.raises(Exception):
+            ScanCreate(
+                name="t", source_type="zip",
+                source_path="/opt/uploads/scans/abc.tar.gz", scan_type="full",
+            )
+
+    def test_denies_zip_type_with_missing_file(self):
+        with pytest.raises(Exception) as exc:
+            ScanCreate(
+                name="t", source_type="zip",
+                source_path="/no/such/uploads/abc.zip", scan_type="full",
+            )
+        assert "不存在或不是文件" in str(exc.value)
 
     def test_allowlist_env_enforced(self, monkeypatch):
         monkeypatch.setenv("DEEPVULN_WEB_LOCAL_SCAN_ROOTS", "/opt/pro/DeepVuln,/srv/code")
@@ -90,3 +130,25 @@ class TestCeleryRedisUrlFallback:
 
         s = CelerySettings()
         assert s.effective_redis_url == "redis://localhost:6379/0"
+
+class TestOrchestratorZipDirectoryGuard:
+    """Defense in depth: the Phase-0 branch must refuse source_type=zip with
+    a directory even when the scan row was created outside schema validation
+    (direct DB writes, legacy rows)."""
+
+    @pytest.mark.asyncio
+    async def test_zip_type_directory_raises_in_phase0(self):
+        from unittest.mock import MagicMock
+
+        from src.web.services.scan_orchestrator import ScanOrchestrator
+
+        orch = ScanOrchestrator(
+            scan_id=1,
+            source_path=str(REPO_ROOT),  # a directory, not a .zip
+            source_type="zip",
+            scan_config={"applicability_gate": False},
+            progress_callback=MagicMock(),
+        )
+        with pytest.raises(ValueError) as exc:
+            await orch._run_l1_preparation()
+        assert "zip" in str(exc.value)

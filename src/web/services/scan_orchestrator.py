@@ -12,48 +12,49 @@ import contextlib
 import logging
 import shutil
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.layers.l3_analysis.engines.base import BaseEngine
-from src.layers.l3_analysis.models import ScanResult, Finding
+from src.core.models.attack_surface import AttackSurfaceReport
 from src.layers.l1_intelligence.tech_stack_detector.detector import TechStackDetector
+from src.layers.l3_analysis.engines.base import BaseEngine
 from src.layers.l3_analysis.llm.client import LLMClient
+from src.layers.l3_analysis.models import Finding, ScanResult
 from src.layers.pipeline.context import ScanContext
 from src.layers.pipeline.phases import PhaseSpec, ScanPhase
 from src.layers.pipeline.scan_pipeline import ScanPipeline
 from src.web.models.database import get_session_local
-from src.web.services.scan_pipeline_adapters import (
-    WebCheckpointSink,
-    WebProgressSink,
-)
 from src.web.models.finding import Finding as FindingModel
-from src.web.services.archive_utils import safe_unpack_archive
-from src.web.services.progress_broadcaster import (
-    ProgressCallback,
-    ProgressBroadcaster,
-)
-from src.web.services.attack_surface_service import (
-    AttackSurfaceService,
-    AttackSurfaceDetectionConfig,
-    DetectionMode,
-)
-from src.core.models.attack_surface import AttackSurfaceReport
-from src.web.services.verification_service import (
-    create_verification_service,
-)
 from src.web.services.adjudication_service import (
     create_adjudication_service,
 )
 from src.web.services.adversarial_service import (
     create_adversarial_service_from_db,
 )
+from src.web.services.archive_utils import safe_unpack_archive
+from src.web.services.attack_surface_service import (
+    AttackSurfaceDetectionConfig,
+    AttackSurfaceService,
+    DetectionMode,
+)
 from src.web.services.incremental_scan import (
     IncrementalScanService,
+)
+from src.web.services.progress_broadcaster import (
+    ProgressBroadcaster,
+    ProgressCallback,
+)
+from src.web.services.scan_pipeline_adapters import (
+    WebCheckpointSink,
+    WebProgressSink,
+)
+from src.web.services.verification_service import (
+    create_verification_service,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,11 +83,11 @@ class ScanOrchestrator:
         self,
         scan_id: int,
         source_path: str,
-        scan_config: Dict[str, Any],
-        progress_callback: Optional[ProgressCallback] = None,
-        db_session_factory: Optional[Callable[[], AsyncSession]] = None,
-        llm_client: Optional[LLMClient] = None,
-        source_type: Optional[str] = None,
+        scan_config: dict[str, Any],
+        progress_callback: ProgressCallback | None = None,
+        db_session_factory: Callable[[], AsyncSession] | None = None,
+        llm_client: LLMClient | None = None,
+        source_type: str | None = None,
     ):
         """Initialize the scan orchestrator.
 
@@ -110,11 +111,11 @@ class ScanOrchestrator:
         self.llm_client = llm_client
 
         # Runtime state
-        self.temp_dir: Optional[Path] = None
-        self.tech_stack: Optional[Dict[str, Any]] = None
-        self.attack_surface_report_obj: Optional[AttackSurfaceReport] = None  # Original AttackSurfaceReport object
-        self.attack_surface_report: Optional[Dict[str, Any]] = None  # Finding context dict
-        self.scan_results: Dict[str, ScanResult] = {}
+        self.temp_dir: Path | None = None
+        self.tech_stack: dict[str, Any] | None = None
+        self.attack_surface_report_obj: AttackSurfaceReport | None = None  # Original AttackSurfaceReport object
+        self.attack_surface_report: dict[str, Any] | None = None  # Finding context dict
+        self.scan_results: dict[str, ScanResult] = {}
         # P7-C6: engines that finished within engine_execution, for per-engine
         # incremental checkpoint / resume-skip. Reset on fresh scan; restored
         # (intersected with restored results) on resume.
@@ -133,23 +134,23 @@ class ScanOrchestrator:
         # resume_data after every task (mid-engine checkpoint).
         self._completed_agent_tasks: list[str] = []
         self._partial_agent_findings: list[dict] = []
-        self.adjudication_summary: Optional[Dict[str, Any]] = None
+        self.adjudication_summary: dict[str, Any] | None = None
 
         # Statistics
         self.total_files = 0
         self.total_findings = 0
         self.total_tokens = 0
-        self.start_time: Optional[datetime] = None
+        self.start_time: datetime | None = None
 
         # Token tracking for separation
         self._adversarial_tokens_used: int = 0  # Track tokens used by adversarial verification
 
         # Services (lazy initialization)
-        self._attack_surface_service: Optional[AttackSurfaceService] = None
-        self.incremental_scan_service: Optional[IncrementalScanService] = None
-        self.incremental_files_to_scan: Optional[set] = None
+        self._attack_surface_service: AttackSurfaceService | None = None
+        self.incremental_scan_service: IncrementalScanService | None = None
+        self.incremental_files_to_scan: set | None = None
 
-    def _get_attack_surface_service(self) -> Optional[AttackSurfaceService]:
+    def _get_attack_surface_service(self) -> AttackSurfaceService | None:
         """Get or create the AttackSurfaceService.
 
         P14-01: Lazy initialization of AttackSurfaceService.
@@ -312,7 +313,7 @@ class ScanOrchestrator:
             ),
         ]
 
-    async def execute_scan(self, resume_from: str | None = None) -> Dict[str, Any]:
+    async def execute_scan(self, resume_from: str | None = None) -> dict[str, Any]:
         """
         Execute the complete scan workflow.
 
@@ -938,7 +939,7 @@ class ScanOrchestrator:
     # Tech Stack Detection
     # ========================================================================
 
-    async def _detect_tech_stack(self) -> Dict[str, Any]:
+    async def _detect_tech_stack(self) -> dict[str, Any]:
         """
         Detect the project's technology stack using TechStackDetector.
 
@@ -951,16 +952,16 @@ class ScanOrchestrator:
     # Engine Selection
     # ========================================================================
 
-    async def _select_engines(self) -> Dict[str, BaseEngine]:
+    async def _select_engines(self) -> dict[str, BaseEngine]:
         """
         Select appropriate analysis engines based on config and tech stack.
 
         Returns:
             Dictionary of {engine_name: engine_instance}
         """
-        from src.layers.l3_analysis.engines.semgrep import SemgrepEngine
         from src.layers.l3_analysis.engines.codeql import CodeQLEngine
         from src.layers.l3_analysis.engines.opencode_agent import OpenCodeAgent
+        from src.layers.l3_analysis.engines.semgrep import SemgrepEngine
 
         selected_engines = {}
         from src.web.models.schemas import DEFAULT_SCAN_ENGINES
@@ -999,7 +1000,9 @@ class ScanOrchestrator:
                 # P3-05: Create CPGPathProvider for attack path analysis
                 cpg_path_provider = None
                 try:
-                    from src.layers.l3_analysis.engines.ast_engine.cpg.path_provider import CPGPathProvider
+                    from src.layers.l3_analysis.engines.ast_engine.cpg.path_provider import (
+                        CPGPathProvider,
+                    )
                     cpg_path_provider = CPGPathProvider()
                     logger.info(f"Scan {self.scan_id}: CPGPathProvider created for agent engine")
                 except Exception as e:
@@ -1032,7 +1035,7 @@ class ScanOrchestrator:
 
     async def _check_codeql_readiness(
         self, engine: "CodeQLEngine"
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Check CodeQL readiness with timeout."""
         try:
             return await asyncio.wait_for(
@@ -1049,7 +1052,7 @@ class ScanOrchestrator:
     # Engine Execution
     # ========================================================================
 
-    async def _execute_engines(self, engines: Dict[str, BaseEngine]) -> None:
+    async def _execute_engines(self, engines: dict[str, BaseEngine]) -> None:
         """
         Execute engines concurrently, checkpointing each as it finishes.
 
@@ -1298,7 +1301,7 @@ class ScanOrchestrator:
                 out.append(rel)
         return out
 
-    def _build_task_plan(self) -> Optional[Dict[str, Any]]:
+    def _build_task_plan(self) -> dict[str, Any] | None:
         """Build the P-A1 task plan from the gate + attack surface.
 
         Returns None whenever taskification should not run (gate disabled,
@@ -1368,7 +1371,7 @@ class ScanOrchestrator:
 
     async def _build_engine_options(
         self, name: str, engine: BaseEngine
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Build engine-specific scan options using tech stack information."""
         options = {}
 
@@ -1695,10 +1698,10 @@ class ScanOrchestrator:
         (previously unexercised) Round 1-3 path.
         """
         from src.layers.l3_analysis.rounds.controller import RoundController
-        from src.layers.l3_analysis.rounds.round_one import RoundOneExecutor
-        from src.layers.l3_analysis.rounds.round_two import RoundTwoExecutor
-        from src.layers.l3_analysis.rounds.round_three import RoundThreeExecutor
         from src.layers.l3_analysis.rounds.round_four import RoundFourExecutor
+        from src.layers.l3_analysis.rounds.round_one import RoundOneExecutor
+        from src.layers.l3_analysis.rounds.round_three import RoundThreeExecutor
+        from src.layers.l3_analysis.rounds.round_two import RoundTwoExecutor
         from src.layers.l3_analysis.strategy.engine import StrategyEngine
 
         codeql_findings = (
@@ -2351,6 +2354,11 @@ class ScanOrchestrator:
             adj_status = adjudication.get("final_status", "")
             status_map = {
                 "confirmed": "confirmed",
+                # FinalStatus.EXPLOITABLE (adjudication.py) must map to the
+                # frontend's closed status set — without this entry every
+                # dataflow-backed EXPLOITABLE finding silently fell through
+                # to the default "pending".
+                "exploitable": "confirmed",
                 "false_positive": "false_positive",
                 "conditional": "conditional",
                 "not_exploitable": "false_positive",
@@ -2471,6 +2479,15 @@ class ScanOrchestrator:
                     self.temp_dir = None
                 raise ValueError(f"Failed to extract ZIP for L1 analysis: {e}")
         else:
+            # Audit 2026-09-08 fix: this branch previously accepted ANY path,
+            # so a scan row with source_type="zip" and a non-.zip directory
+            # (e.g. written outside the API schema validation) would scan
+            # arbitrary server paths. Only "local" sources may land here.
+            if self.source_type == "zip":
+                raise ValueError(
+                    f"zip source_path 必须是 .zip 文件，收到目录: '{source_path}' "
+                    f"（拒绝执行以防止任意目录扫描）"
+                )
             self.source_path = source_path
 
         # Step 1: TechStackDetection
@@ -2524,7 +2541,7 @@ class ScanOrchestrator:
         # NOTE: Don't clean up temp_dir here - it will be reused by Phase 1
         # The temp_dir will be cleaned up at the end of the scan in _cleanup()
 
-    async def _detect_tech_stack_for_l1(self) -> Dict[str, Any]:
+    async def _detect_tech_stack_for_l1(self) -> dict[str, Any]:
         """
         Detect tech stack for L1_Preparation phase.
 
@@ -2534,7 +2551,7 @@ class ScanOrchestrator:
         # Reuse existing tech stack detection logic
         return await self._detect_tech_stack_impl()
 
-    async def _detect_tech_stack_impl(self) -> Dict[str, Any]:
+    async def _detect_tech_stack_impl(self) -> dict[str, Any]:
         """
         Implementation of tech stack detection.
 
@@ -2577,7 +2594,7 @@ class ScanOrchestrator:
             "_full_stack": tech_stack,
         }
 
-    async def _update_token_statistics(self) -> Dict[str, Any]:
+    async def _update_token_statistics(self) -> dict[str, Any]:
         """Update token usage statistics (P14-05).
 
         This method should be called during Phase 6 (Result_Finalization)
@@ -2674,10 +2691,10 @@ class ScanOrchestrator:
 
 def create_scan_orchestrator(
     scan_id: int,
-    scan_config: Dict[str, Any],
-    progress_callback: Optional[ProgressCallback] = None,
-    llm_client: Optional[LLMClient] = None,
-    source_type: Optional[str] = None,
+    scan_config: dict[str, Any],
+    progress_callback: ProgressCallback | None = None,
+    llm_client: LLMClient | None = None,
+    source_type: str | None = None,
 ) -> ScanOrchestrator:
     """
     Factory function to create a ScanOrchestrator instance.

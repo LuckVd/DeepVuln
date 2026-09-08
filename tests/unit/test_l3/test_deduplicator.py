@@ -3,27 +3,27 @@
 import pytest
 
 from src.layers.l3_analysis.deduplicator import (
-    DeduplicationResult,
-    normalize_code_element,
-    normalize_function_name,
-    normalize_file_path,
-    generate_ast_hash,
-    extract_sink,
-    extract_source,
-    extract_data_flow_path,
-    extract_category,
-    get_exploitability_level,
-    get_engine_weight,
-    compare_findings_for_merge,
-    merge_findings,
     ASTDeduplicator,
-    deduplicate_findings,
+    ClusterBasedDeduplicator,
+    ClusterDeduplicatorConfig,
+    DeduplicationResult,
+    LLMClusterResult,
     # P6-17: Cluster-based deduplication
     LocationCluster,
-    LLMClusterResult,
-    ClusterDeduplicatorConfig,
-    ClusterBasedDeduplicator,
     cluster_findings_by_location,
+    compare_findings_for_merge,
+    deduplicate_findings,
+    extract_category,
+    extract_data_flow_path,
+    extract_sink,
+    extract_source,
+    generate_ast_hash,
+    get_engine_weight,
+    get_exploitability_level,
+    merge_findings,
+    normalize_code_element,
+    normalize_file_path,
+    normalize_function_name,
 )
 
 
@@ -1081,3 +1081,64 @@ class TestLLMClusterResult:
         assert len(result.removed) == 0
         assert result.reasoning == "All unique"
         assert result.confidence == 0.9
+
+
+class TestLLMDedupCoverageGuarantee:
+    """Audit 2026-09-08 fix: an LLM grouping response that omits some
+    findings from its groups used to silently DROP them (neither kept nor
+    removed). Ungrouped findings must be preserved."""
+
+    def _dedup(self):
+        return ClusterBasedDeduplicator()
+
+    def _resp(self, groups):
+        import json as _json
+        return _json.dumps({"groups": groups, "analysis": "test"})
+
+    def test_omitted_findings_are_preserved(self):
+        d = self._dedup()
+        f1 = MockFinding(finding_id="f1", final_score=0.9)
+        f2 = MockFinding(finding_id="f2", final_score=0.8)
+        f3 = MockFinding(finding_id="f3", final_score=0.7)
+        # LLM groups only cover f1/f2 (f2 deduped into f1) — f3 must not vanish
+        result = d._parse_llm_response(
+            [f1, f2, f3],
+            self._resp([{"indices": [0, 1], "reason": "same root cause"}]),
+        )
+        kept_ids = {f.id for f in result.keep}
+        assert kept_ids == {"f1", "f3"}
+        assert [f.id for f in result.removed] == ["f2"]
+
+    def test_negative_index_is_rejected(self):
+        d = self._dedup()
+        f1 = MockFinding(finding_id="f1", final_score=0.9)
+        f2 = MockFinding(finding_id="f2", final_score=0.8)
+        result = d._parse_llm_response(
+            [f1, f2],
+            self._resp([{"indices": [0, -1], "reason": "negative alias"}]),
+        )
+        # -1 must not alias f2; f2 is ungrouped → preserved
+        kept_ids = [f.id for f in result.keep]
+        assert set(kept_ids) == {"f1", "f2"}
+
+    def test_full_coverage_still_works(self):
+        d = self._dedup()
+        f1 = MockFinding(finding_id="f1", final_score=0.9)
+        f2 = MockFinding(finding_id="f2", final_score=0.5)
+        result = d._parse_llm_response(
+            [f1, f2],
+            self._resp([{"indices": [0, 1], "reason": "dup"}]),
+        )
+        assert [f.id for f in result.keep] == ["f1"]
+        assert [f.id for f in result.removed] == ["f2"]
+
+    def test_duplicate_count_accumulates_not_overwrites(self):
+        d = self._dedup()
+        f1 = MockFinding(finding_id="f1", final_score=0.9)
+        f1.duplicate_count = 2  # already carries dupes from earlier merging
+        f2 = MockFinding(finding_id="f2", final_score=0.5)
+        result = d._parse_llm_response(
+            [f1, f2],
+            self._resp([{"indices": [0, 1], "reason": "dup"}]),
+        )
+        assert result.keep[0].duplicate_count == 3

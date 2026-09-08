@@ -1,17 +1,17 @@
 """Pydantic schemas for API requests and responses."""
 
 from datetime import datetime, timezone
-from typing import Optional, Any, Annotated
+from typing import Annotated, Any
+
 from pydantic import (
     BaseModel,
-    Field,
     ConfigDict,
+    Field,
     ValidationInfo,
     field_validator,
     model_validator,
 )
 from pydantic.functional_serializers import PlainSerializer
-
 
 # Naive UTC datetimes are serialized with a trailing 'Z' so that JavaScript
 # `new Date(...)` correctly interprets them as UTC rather than local time.
@@ -300,7 +300,7 @@ class PhaseInfo(BaseModel):
     name: str
     status: str
     progress_percent: int = 0
-    duration_seconds: Optional[float] = None
+    duration_seconds: float | None = None
     findings: int = 0
     tokens_used: int = 0
 
@@ -310,9 +310,9 @@ class ScanProgressResponse(BaseModel):
     scan_id: int
     status: str
     progress_percent: int
-    current_phase: Optional[str] = None
-    current_step: Optional[str] = None
-    current_engine: Optional[str] = None
+    current_phase: str | None = None
+    current_step: str | None = None
+    current_engine: str | None = None
 
     # File statistics
     total_files: int = 0
@@ -336,8 +336,8 @@ class ScanProgressResponse(BaseModel):
     concurrency: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
     # Time information
-    started_at: Optional[UtcDateTime] = None
-    estimated_completion: Optional[UtcDateTime] = None
+    started_at: UtcDateTime | None = None
+    estimated_completion: UtcDateTime | None = None
 
 
 class AgentConversationMessage(BaseModel):
@@ -345,13 +345,13 @@ class AgentConversationMessage(BaseModel):
     turn: int
     role: str  # user, assistant, system, critic, verifier
     message: str
-    reasoning: Optional[str] = None
-    action: Optional[str] = None
-    tool_name: Optional[str] = None
-    tool_input: Optional[dict] = None
-    tokens: Optional[int] = None
-    tokens_input: Optional[int] = None
-    tokens_output: Optional[int] = None
+    reasoning: str | None = None
+    action: str | None = None
+    tool_name: str | None = None
+    tool_input: dict | None = None
+    tokens: int | None = None
+    tokens_input: int | None = None
+    tokens_output: int | None = None
 
 
 class AdversarialStatus(BaseModel):
@@ -360,14 +360,14 @@ class AdversarialStatus(BaseModel):
     round: int = 0
     max_rounds: int = 5
     current_findings: int = 0
-    verifying_finding_id: Optional[str] = None
+    verifying_finding_id: str | None = None
 
 
 class AgentConversationResponse(BaseModel):
     """Agent conversation response."""
     scan_id: int
-    phase: Optional[str] = None
-    current_file: Optional[dict] = None
+    phase: str | None = None
+    current_file: dict | None = None
     conversation: list[AgentConversationMessage] = Field(default_factory=list)
     adversarial_status: AdversarialStatus = Field(default_factory=AdversarialStatus)
 
@@ -375,8 +375,8 @@ class AgentConversationResponse(BaseModel):
 class CurrentFileResponse(BaseModel):
     """Current file being scanned."""
     scan_id: int
-    current_file: Optional[dict] = None
-    file_preview: Optional[dict] = None
+    current_file: dict | None = None
+    file_preview: dict | None = None
     agent_actions_on_file: list[dict] = Field(default_factory=list)
 
 
@@ -385,7 +385,7 @@ class ScanBase(BaseModel):
     name: str = Field(..., min_length=1, max_length=255, description="Scan task name")
     source_type: str = Field(..., pattern="^(local|git|zip)$", description="Source type")
     source_path: str = Field(..., description="Source path or URL")
-    branch: Optional[str] = Field(None, description="Git branch (for git sources)")
+    branch: str | None = Field(None, description="Git branch (for git sources)")
     scan_type: str = Field(..., pattern="^(full|base|incremental)$")
     config: ScanConfig = Field(
         default_factory=ScanConfig,
@@ -401,8 +401,26 @@ class ScanBase(BaseModel):
         reports is itself a vulnerability. ``local`` scans must point to an
         existing directory, must not be a sensitive system path, and — when
         ``DEEPVULN_WEB_LOCAL_SCAN_ROOTS`` is configured — must resolve under
-        one of the allowed roots. ``git``/``zip`` source types are untouched.
+        one of the allowed roots. ``zip`` scans must point at an actual
+        ``.zip`` file (the server-side upload product); a ``zip`` scan whose
+        source_path is a plain directory bypassed every check below and made
+        the orchestrator scan arbitrary server paths.
         """
+        if info.data.get("source_type") == "zip":
+            sp = v.strip()
+            if not sp:
+                raise ValueError("zip source_path 不能为空")
+            from pathlib import Path
+
+            if not sp.lower().endswith(".zip"):
+                raise ValueError(
+                    f"zip source_path 必须指向 .zip 文件（上传产物），收到: '{sp}'。"
+                    f"如需扫描服务器目录请使用 local 类型（受扫描根目录约束）"
+                )
+            if not Path(sp).is_file():
+                raise ValueError(f"zip source_path 不存在或不是文件: '{sp}'")
+            return v
+
         if info.data.get("source_type") != "local":
             return v
 
@@ -481,19 +499,19 @@ class ScanResponse(BaseModel):
     name: str
     source_type: str
     source_path: str
-    branch: Optional[str] = None
+    branch: str | None = None
     status: str
     scan_type: str
-    config: Optional[ScanConfig] = None
-    current_phase: Optional[str] = None
+    config: ScanConfig | None = None
+    current_phase: str | None = None
     progress_percent: int = 0
 
     # Statistics
     total_files: int = 0
-    analyzed_files: Optional[int] = 0
+    analyzed_files: int | None = 0
     findings_count: int = 0
     tokens_used: int = 0
-    token_usage: Optional[dict] = None  # P14-05: 详细词元使用统计
+    token_usage: dict | None = None  # P14-05: 详细词元使用统计
 
     # Severity breakdown
     critical_count: int = 0
@@ -505,18 +523,18 @@ class ScanResponse(BaseModel):
     false_positive_count: int = 0
 
     # P14-01/05/06: 扩展字段
-    attack_surface: Optional[dict] = None  # P14-01: 攻击面统计
-    adjudication_summary: Optional[dict] = None  # P14-03: 仲裁摘要
-    adversarial_summary: Optional[dict] = None  # P14-04: 对抗性摘要
-    incremental_stats: Optional[dict] = None  # P14-06: 增量扫描统计
+    attack_surface: dict | None = None  # P14-01: 攻击面统计
+    adjudication_summary: dict | None = None  # P14-03: 仲裁摘要
+    adversarial_summary: dict | None = None  # P14-04: 对抗性摘要
+    incremental_stats: dict | None = None  # P14-06: 增量扫描统计
 
     # Agent analysis detail
-    agent_analyzed_files: Optional[list[str]] = None
+    agent_analyzed_files: list[str] | None = None
 
     # Timestamps
     created_at: UtcDateTime
-    started_at: Optional[UtcDateTime] = None
-    completed_at: Optional[UtcDateTime] = None
+    started_at: UtcDateTime | None = None
+    completed_at: UtcDateTime | None = None
 
 
 class ScanListResponse(BaseModel):
@@ -535,15 +553,15 @@ class FindingBase(BaseModel):
     """Base finding schema."""
     vuln_type: str
     severity: str
-    confidence: Optional[float] = None
+    confidence: float | None = None
     file_path: str
-    line_start: Optional[int] = None
-    line_end: Optional[int] = None
-    function_name: Optional[str] = None
+    line_start: int | None = None
+    line_end: int | None = None
+    function_name: str | None = None
     title: str
-    description: Optional[str] = None
-    evidence: Optional[str] = None
-    remediation: Optional[str] = None
+    description: str | None = None
+    evidence: str | None = None
+    remediation: str | None = None
 
 
 class FindingCreate(FindingBase):
@@ -554,7 +572,7 @@ class FindingCreate(FindingBase):
 class FindingUpdate(BaseModel):
     """Schema for updating a finding."""
     status: str
-    extra_metadata: Optional[dict] = None
+    extra_metadata: dict | None = None
 
 
 class FindingResponse(FindingBase):
@@ -565,8 +583,8 @@ class FindingResponse(FindingBase):
     scan_id: int
     engine: str
     status: str
-    cpg_path: Optional[dict] = None
-    extra_metadata: Optional[dict] = None
+    cpg_path: dict | None = None
+    extra_metadata: dict | None = None
     created_at: UtcDateTime
 
 
@@ -590,17 +608,17 @@ class ScanEventResponse(BaseModel):
     scan_id: int
     event_type: str
     event_level: str = "info"
-    message: Optional[str] = None
-    details: Optional[dict] = None
-    engine_name: Optional[str] = None
+    message: str | None = None
+    details: dict | None = None
+    engine_name: str | None = None
 
     # Agent fields
     agent_turn: int = 0
-    agent_role: Optional[str] = None
-    agent_message: Optional[str] = None
+    agent_role: str | None = None
+    agent_message: str | None = None
 
     # File fields
-    file_path: Optional[str] = None
+    file_path: str | None = None
     file_index: int = 0
     file_total: int = 0
 
@@ -628,7 +646,7 @@ class PauseScanResponse(BaseModel):
     status: str
     checkpoint_saved: bool
     paused_at: UtcDateTime
-    current_phase: Optional[str] = None
+    current_phase: str | None = None
     can_resume: bool
 
 
@@ -636,7 +654,7 @@ class ResumeScanResponse(BaseModel):
     """Response for resume scan request."""
     scan_id: int
     status: str
-    resumed_from_phase: Optional[str] = None
+    resumed_from_phase: str | None = None
     resumed_at: UtcDateTime
     task_id: str
     skip_phases: list[str] = []
@@ -655,7 +673,7 @@ class ScanStatusResponse(BaseModel):
     scan_id: int
     status: str
     progress_percent: int
-    current_phase: Optional[str] = None
+    current_phase: str | None = None
     available_actions: list[str]
     can_pause: bool
     can_resume: bool
@@ -669,7 +687,7 @@ class ScanStatusResponse(BaseModel):
 class WebSocketEvent(BaseModel):
     """Schema for WebSocket events."""
     type: str
-    message: Optional[str] = None
-    data: Optional[dict] = None
-    tokens_used: Optional[int] = None
-    timestamp: Optional[UtcDateTime] = None
+    message: str | None = None
+    data: dict | None = None
+    tokens_used: int | None = None
+    timestamp: UtcDateTime | None = None

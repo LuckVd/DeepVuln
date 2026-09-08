@@ -2,6 +2,22 @@
 
 ## 2026-09-08
 
+### 全项目深度审查 + 第一批正确性/安全修复（审计 P0/P1 八项）✅
+
+- **审查产出**: `docs/ai/audit-2026-09-08-full-project-review.md` —— 6 通道并行深查（引擎/裁决链路/L1+编排/Web 平台安全/规则与提示词/基准方法论），关键 P0/P1 声明全部人工复核属实；全项目改进路线图（P0/P1/P2 分级 + 高 ROI 五件事）。本条目为其中**边界清晰、可立即验证**的 8 项修复，架构性大项（worker 沙箱化、WooYun/SCA 接线、攻击面 coverage 矩阵等）留待后续批次
+- **修复清单**（每项均配回归测试）:
+  1. **exploitable 状态落库丢失（P0）**: `_derive_finding_status` adjudication status_map 缺 `"exploitable"` 键 → 数据流背书的旗舰 EXPLOITABLE 落库为 pending；补映射 `"exploitable" → "confirmed"`（前端闭合值域）+ 10 个测试
+  2. **zip 路径校验旁路（P0）**: `source_type=zip` + 非 .zip 路径完全绕过 schema 校验 → orchestrator else 分支扫任意服务器目录（如 `/app` 自身，agent 可读 `.env` 并经报告回显）；schema 层强制 zip 必须 .zip 后缀且文件存在 + orchestrator 层同款守卫（防绕过 API 直接写 DB 的行）+ 4 个测试
+  3. **LLM 去重丢 finding（P0）**: `_parse_llm_response` 的 groups 未覆盖的索引既不 keep 也不 removed 直接消失（真阳性无声蒸发通道）；补 covered 集合校验，未覆盖一律保留 + warning；顺带修负索引（`i < len` 放过 -1 别名尾元素）与 duplicate_count 覆盖改累加 + 4 个测试
+  4. **submit_findings 畸形参数被当空结论（P1）**: 解析失败返回 `{}` 被当作"提交了空数组"（可信"无漏洞"判定）→ 假阴性通道；`_parse_args` 改返回 `None` 区分失败，失败回喂错误 tool 消息让模型重发（合法空提交语义不变）+ 3 个测试
+  5. **CPG 证据挂接行号解析 bug（P1）**: `int(parts[2])` 取的是文件段（真实格式 `cpg:ast:{file}:{line}:{type}`），行号匹配恒失败 → finding 挂到无关"数据流证据"；改从尾部解析（`parts[-2]`，兼防文件名含冒号，CFG block id int 失败自然跳过）+ 3 个测试
+  6. **suspicious_code 定位错位（P1）**: 全部 fallback 到 `task.files[0]`，B 文件的可疑项记到 A 名下；文件解析收敛到 `_convert_suspicious_to_finding` 内部（item.file > location 文件段 > 审计文件，绝对路径统一归一化）+ 4 个测试
+  7. **裁决层 Rule 3 证据门（P1）**: LLM 兜底单票 EXPLOITABLE（对抗辩论默认关）可直达最终 EXPLOITABLE；`apply_exploitability_override` Rule 3 增查 `metadata["dataflow_backed"]`（仅 Round-4 confirming≥1 时写入、LLM 无法伪造）——无数据流背书的 EXPLOITABLE 降级 CONDITIONAL 复核；有背书路径行为不变 + 6 个测试
+  8. **`.env` 入镜像（P1）**: `.dockerignore` 无 `.env` 条目，`COPY . /app` 会把真实 API key/JWT secret 打进镜像层；补 `.env`/`.env.*`（保留 example）；compose 构建不受影响（env 从宿主注入非构建上下文）
+- **顺带修复**: `test_concurrency.py` 过时断言（默认并发 5→10 后未更新，审查期间唯一失败测试）
+- **语义更新说明**: 两个旧测试按新语义更新——`test_empty_groups`（空分组=保留全部而非丢弃全部）、`test_exploitable_high_confirms`（补 dataflow_backed 元数据并新增无背书降级用例）
+- **测试**: 新增 33 个回归测试；`tests/unit` 全量 **3254 passed / 0 failed / 6 skipped**（较修复前 3220/1 failed）；ruff 触达文件 lint 清零
+
 ### Agent 引擎真 Agent 化 — 原生 function calling 多轮审计会话（替换默认执行模式）✅
 
 - **决议**: 三项用户决策——原生 function calling（非文本协议）/ 任务级 session / 直接替换默认（单轮审计保留为降级路径）

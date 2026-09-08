@@ -6,15 +6,13 @@ Tests the AI-powered security analysis engine without requiring actual LLM calls
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from src.layers.l3_analysis import Finding, OpenCodeAgent, SeverityLevel
 from src.layers.l3_analysis.engines.opencode_agent import (
     SEVERITY_MAP,
-    SKIP_DIRECTORIES,
-    ANALYZABLE_EXTENSIONS,
 )
 from src.layers.l3_analysis.llm.client import LLMClient, LLMProvider, LLMResponse, TokenUsage
 
@@ -742,3 +740,131 @@ class TestIterativeScanLoop:
         assert "__init__.py" not in analyzed
         assert "barrel.py" not in analyzed
         assert "real.py" in analyzed
+
+
+class TestMatchFindingToCpgPath:
+    """Audit 2026-09-08 fix: node-id line parsing read parts[2] (the FILE
+    segment of "cpg:ast:{file}:{line}:{type}"), so int() always failed and
+    every path scored line_match=0 — findings were attached to essentially
+    arbitrary "dataflow evidence"."""
+
+    def _agent(self):
+        from src.layers.l3_analysis.engines.opencode_agent import OpenCodeAgent
+        return OpenCodeAgent.__new__(OpenCodeAgent)
+
+    def _finding(self, line):
+        from src.layers.l3_analysis.models import CodeLocation, Finding, FindingType, SeverityLevel
+        return Finding(
+            id="f1", rule_id="r", type=FindingType.VULNERABILITY,
+            severity=SeverityLevel.HIGH, confidence=0.8,
+            title="t", description="d",
+            location=CodeLocation(file="app/handlers.py", line=line, function="fn"),
+            source="agent",
+        )
+
+    def _path(self, node_ids, confidence=0.5):
+        from src.layers.l3_analysis.engines.ast_engine.path_finder.models import (
+            AttackPath,
+            PathType,
+        )
+        return AttackPath(
+            entry_point=node_ids[0], sink=node_ids[-1],
+            path_type=PathType.DATAFLOW, path=list(node_ids),
+            confidence=confidence,
+        )
+
+    def test_line_match_now_selects_relevant_path(self):
+        agent = self._agent()
+        relevant = self._path([
+            "cpg:ast:app/handlers.py:42:function_definition",
+            "cpg:call:app/handlers.py:45:query",
+        ])
+        other = self._path([
+            "cpg:ast:other/mod.go:900:function_definition",
+            "cpg:call:other/mod.go:905:exec",
+        ], confidence=0.9)
+        best = agent._match_finding_to_cpg_path(self._finding(45), [other, relevant])
+        assert best is relevant  # exact line beats higher path confidence
+
+    def test_file_with_colon_does_not_break_parsing(self):
+        agent = self._agent()
+        path = self._path([
+            "cpg:ast:weird:dir/file.py:42:function_definition",
+        ])
+        best = agent._match_finding_to_cpg_path(self._finding(42), [path])
+        assert best is path
+
+    def test_cfg_block_ids_are_skipped_gracefully(self):
+        agent = self._agent()
+        path = self._path([
+            "cpg:cfg:app.py:some_function:block0",
+            "cpg:cfg:app.py:some_function:block1",
+        ])
+        # No crash; falls back to confidence-based selection
+        best = agent._match_finding_to_cpg_path(self._finding(10), [path])
+        assert best is path
+
+
+class TestSuspiciousCodeLocation:
+    """Audit 2026-09-08 fix: suspicious items used to be located at
+    task.files[0] regardless of their own file/location fields."""
+
+    def _engine(self):
+        import logging
+
+        from src.layers.l3_analysis.engines.opencode_agent import OpenCodeAgent
+        eng = OpenCodeAgent.__new__(OpenCodeAgent)
+        eng.logger = logging.getLogger("test")
+        return eng
+
+    def _session_result(self, suspicious):
+        from src.layers.l3_analysis.engines.agent_session import AgentSessionResult
+        return AgentSessionResult(suspicious_code=suspicious)
+
+    def test_suspicious_uses_own_file_field(self, tmp_path):
+        eng = self._engine()
+        result = self._session_result([{
+            "file": "app/other_file.py", "location": "app/other_file.py:7",
+            "why_suspicious": "eval usage", "potential_vulnerability": "code_injection",
+            "confidence": 0.3,
+        }])
+        findings = eng._convert_agent_session_result(
+            result, tmp_path, fallback_file="app/views.py"
+        )
+        assert len(findings) == 1
+        assert findings[0].location.file == "app/other_file.py"
+        assert findings[0].location.line == 7
+
+    def test_suspicious_falls_back_to_location_string(self, tmp_path):
+        eng = self._engine()
+        result = self._session_result([{
+            "location": "app/from_location.py:12",
+            "why_suspicious": "x", "potential_vulnerability": "y",
+        }])
+        findings = eng._convert_agent_session_result(
+            result, tmp_path, fallback_file="app/views.py"
+        )
+        assert findings[0].location.file == "app/from_location.py"
+
+    def test_suspicious_fallback_when_no_file_info(self, tmp_path):
+        eng = self._engine()
+        result = self._session_result([{
+            "why_suspicious": "x", "potential_vulnerability": "y",
+        }])
+        findings = eng._convert_agent_session_result(
+            result, tmp_path, fallback_file="app/views.py"
+        )
+        assert findings[0].location.file == "app/views.py"
+
+    def test_suspicious_absolute_path_normalized(self, tmp_path):
+        eng = self._engine()
+        (tmp_path / "app").mkdir(exist_ok=True)
+        (tmp_path / "app" / "abs.py").write_text("x=1\n")
+        result = self._session_result([{
+            "file": str(tmp_path / "app" / "abs.py"), "location": "ignored:1",
+            "why_suspicious": "x", "potential_vulnerability": "y",
+        }])
+        findings = eng._convert_agent_session_result(
+            result, tmp_path, fallback_file="app/views.py"
+        )
+        assert findings[0].location.file == "app/abs.py"

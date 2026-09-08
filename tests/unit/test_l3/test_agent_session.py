@@ -12,8 +12,6 @@ Covers:
 """
 
 import json
-import re
-from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,7 +26,6 @@ from src.layers.l3_analysis.engines.agent_session import (
 )
 from src.layers.l3_analysis.llm.client import LLMResponse, TokenUsage
 from src.layers.l3_analysis.llm.openai_client import OpenAIClient
-
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -354,8 +351,7 @@ class TestTaskPoolAgentIntegration:
     async def test_session_findings_flow_through_pool(self, repo):
         agent = self._agent()
         plan = self._plan(repo)
-        from src.layers.l3_analysis.models import CodeLocation, Finding, \
-            FindingType, SeverityLevel
+        from src.layers.l3_analysis.models import CodeLocation, Finding, FindingType, SeverityLevel
 
         fake = Finding(
             id="agent-x", rule_id="sql_injection",
@@ -427,7 +423,6 @@ class TestTaskPoolAgentIntegration:
         agent = self._agent()
         plan = self._plan(repo)
 
-        from src.layers.l3_analysis.engines.agent_session import AgentSessionResult
 
         capped = AgentSessionResult(stop_reason="step_cap", steps=10, tokens=5_000)
 
@@ -459,7 +454,6 @@ class TestTaskPoolAgentIntegration:
         agent = self._agent()
         plan = self._plan(repo)
 
-        from src.layers.l3_analysis.engines.agent_session import AgentSessionResult
 
         class StubSession:
             def __init__(self, **kw):
@@ -476,3 +470,55 @@ class TestTaskPoolAgentIntegration:
             result = await agent.scan(repo, task_plan=plan)
         assert single.await_count == 0  # no degradation
         assert result.findings == []
+
+
+class TestMalformedSubmissionHandling:
+    """Audit 2026-09-08 fix: a submit_findings call with malformed JSON args
+    used to be merged as an empty submission and end the session as
+    "submitted" with zero findings — a trusted false-negative verdict. It
+    must instead be fed back as an error and the session continues."""
+
+    @pytest.mark.asyncio
+    async def test_malformed_submit_does_not_end_session(self, repo):
+        llm = ScriptedLLM([
+            _resp(tool_calls=[_tc("submit_findings", '{findings: [BROKEN')]),
+            _resp(tool_calls=[_tc("submit_findings", json.dumps({
+                "findings": [{"type": "xss", "file": "app/views.py",
+                              "line": 2, "severity": "medium",
+                              "confidence": 0.8, "title": "XSS",
+                              "description": "d", "recommendation": "r"}],
+                "summary": "ok",
+            }))]),
+        ])
+        s = AgentSession(source_path=repo, llm=llm, task_brief=BRIEF, max_steps=10)
+        r = await s.run()
+        assert r.stop_reason == "submitted"
+        assert len(r.findings) == 1
+        # the error was fed back as a tool message before the retry
+        assert any("合法 JSON" in str(m.get("content")) for m in llm.calls[1]
+                   if m.get("role") == "tool")
+
+    @pytest.mark.asyncio
+    async def test_valid_empty_submit_still_trusted(self, repo):
+        llm = ScriptedLLM([
+            _resp(tool_calls=[_tc("submit_findings", json.dumps({
+                "findings": [], "suspicious_code": [], "summary": "clean",
+            }))]),
+        ])
+        s = AgentSession(source_path=repo, llm=llm, task_brief=BRIEF, max_steps=5)
+        r = await s.run()
+        assert r.stop_reason == "submitted"
+        assert r.findings == []  # legitimate "no vulns" conclusion
+
+    @pytest.mark.asyncio
+    async def test_malformed_tool_args_not_executed(self, repo):
+        llm = ScriptedLLM([
+            _resp(tool_calls=[_tc("grep", '{"pattern": BROKEN')]),
+            _resp(tool_calls=[_tc("submit_findings", json.dumps({
+                "findings": [], "summary": "done",
+            }))]),
+        ])
+        s = AgentSession(source_path=repo, llm=llm, task_brief=BRIEF, max_steps=10)
+        r = await s.run()
+        assert r.stop_reason == "submitted"
+        assert "grep" not in r.tool_stats  # malformed call never executed
