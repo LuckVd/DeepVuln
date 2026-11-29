@@ -7,25 +7,24 @@ description: "CodeQL security queries for DeepVuln"
 use_custom_queries: true
 
 # Default query suites by language
+# NOTE: only *-security-extended suites are listed — the engine resolves those
+# to <pack>/codeql-suites/<suite>.qls. Any other suite name falls through to the
+# pack:suite CLI notation, which fails with rc=2 on pack layout 1.9.0+
+# (e.g. codeql/python-queries:python-code-scanning is not a directory), so
+# *-code-scanning entries were removed 2026-11-11.
 default_suites:
   java:
     - java-security-extended
-    - java-code-scanning
   python:
     - python-security-extended
-    - python-code-scanning
   go:
     - go-security-extended
-    - go-code-scanning
   javascript:
     - javascript-security-extended
-    - javascript-code-scanning
   cpp:
     - cpp-security-extended
-    - cpp-code-scanning
   csharp:
     - csharp-security-extended
-    - csharp-code-scanning
 
 # Custom query directories
 custom_queries:

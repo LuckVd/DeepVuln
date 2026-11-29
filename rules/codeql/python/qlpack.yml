@@ -1,0 +1,5 @@
+name: deepvuln/python-custom
+version: 0.0.1
+description: DeepVuln custom Python security queries (compiled against codeql/python-all)
+dependencies:
+  codeql/python-all: ^7.2.9

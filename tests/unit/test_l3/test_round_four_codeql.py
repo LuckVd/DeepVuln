@@ -532,9 +532,8 @@ class TestExploitabilityWithCodeQL:
 
         result = await executor._verify_exploitability(candidate)
 
-        # P5-01d multi-dimensional scoring: sanitizers detected + no entry point
-        # reachable(no) + user_input(yes) + sanitizer(yes, partial) + attack_surface(no) -> NOT_EXPLOITABLE
-        assert result.status == ExploitabilityStatus.NOT_EXPLOITABLE
+        # A suspected sanitizer without value/path binding is not a negative proof.
+        assert result.status == ExploitabilityStatus.NEEDS_REVIEW
         # Reasoning now shows multi-dimensional scoring info
         assert "Multi-dimensional" in result.reasoning or "score" in result.reasoning.lower()
 

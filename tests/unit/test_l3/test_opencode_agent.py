@@ -184,16 +184,41 @@ class TestOpenCodeAgentFileFinding:
         assert len(files) == 1
         assert files[0].name == "main.py"
 
-    def test_skip_large_files(self, agent, tmp_path):
-        """Test that large files are skipped."""
+    def test_large_files_chunk_planned_not_skipped(self, agent, tmp_path):
+        """MERO-22 阶段 1: oversized files are chunk-planned and queued.
+
+        The historical hard 100KB exclusion silently dropped files like
+        Jenkins.java (150KB); discovery now keeps them with a function/class
+        chunk plan, and records the exclusion only past the hard ceiling.
+        """
         (tmp_path / "small.py").write_text("print('hello')")
-        # Create a large file (default max is 100KB)
-        large_content = "x" * 200000
+        large_content = "\n".join(
+            f"def func_{i}():\n    x = {i}" for i in range(6000)
+        )  # ~120KB of real python
         (tmp_path / "large.py").write_text(large_content)
 
-        files = agent._find_analyzable_files(tmp_path)
-        assert len(files) == 1
-        assert files[0].name == "small.py"
+        files, plans, discovery = agent._discover_files(tmp_path)
+        names = {f.name for f in files}
+        assert "small.py" in names
+        assert "large.py" in names, "oversized file must be queued, not excluded"
+        assert plans.get(tmp_path / "large.py"), "chunk plan required"
+        assert discovery["chunked"][0]["path"] == "large.py"
+        assert all(
+            f["reason"] not in ("oversize_hard_limit",)
+            for f in discovery["filtered"]
+        )
+
+    def test_beyond_hard_ceiling_excluded_with_gap_record(self, tmp_path):
+        """Files past max_chunked_file_size are excluded *with* a ledger gap."""
+        from src.layers.l3_analysis.engines.opencode_agent import OpenCodeAgent
+
+        agent = OpenCodeAgent(llm_client=MockLLMClient(), max_chunked_file_size=1000)
+        (tmp_path / "big.py").write_text("x = 1\n" * 500)
+
+        files, _plans, discovery = agent._discover_files(tmp_path)
+        assert files == []
+        assert discovery["filtered"][0]["reason"] == "oversize_hard_limit"
+        assert discovery["filtered"][0]["coverage"] == "gap"
 
 
 class TestOpenCodeAgentScan:
@@ -826,7 +851,7 @@ class TestSuspiciousCodeLocation:
         result = self._session_result([{
             "file": "app/other_file.py", "location": "app/other_file.py:7",
             "why_suspicious": "eval usage", "potential_vulnerability": "code_injection",
-            "confidence": 0.3,
+            "code_snippet": "eval(user_input)", "confidence": 0.3,
         }])
         findings = eng._convert_agent_session_result(
             result, tmp_path, fallback_file="app/views.py"
@@ -840,6 +865,7 @@ class TestSuspiciousCodeLocation:
         result = self._session_result([{
             "location": "app/from_location.py:12",
             "why_suspicious": "x", "potential_vulnerability": "y",
+            "code_snippet": "x(user_input)",
         }])
         findings = eng._convert_agent_session_result(
             result, tmp_path, fallback_file="app/views.py"
@@ -850,6 +876,7 @@ class TestSuspiciousCodeLocation:
         eng = self._engine()
         result = self._session_result([{
             "why_suspicious": "x", "potential_vulnerability": "y",
+            "line": 3, "code_snippet": "x(user_input)",
         }])
         findings = eng._convert_agent_session_result(
             result, tmp_path, fallback_file="app/views.py"
@@ -863,6 +890,7 @@ class TestSuspiciousCodeLocation:
         result = self._session_result([{
             "file": str(tmp_path / "app" / "abs.py"), "location": "ignored:1",
             "why_suspicious": "x", "potential_vulnerability": "y",
+            "code_snippet": "x(user_input)",
         }])
         findings = eng._convert_agent_session_result(
             result, tmp_path, fallback_file="app/views.py"

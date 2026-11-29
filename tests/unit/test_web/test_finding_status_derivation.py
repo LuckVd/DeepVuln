@@ -10,6 +10,7 @@ landed in the DB as "pending" under the default configuration
 
 from unittest.mock import MagicMock
 
+from src.layers.l3_analysis.evidence_policy import EVIDENCE_SCHEMA_VERSION, build_codeql_flow_evidence
 from src.layers.l3_analysis.models import (
     CodeLocation,
     EvidenceStrength,
@@ -46,18 +47,27 @@ def _finding(metadata=None) -> Finding:
     )
 
 
+def _qualified(tmp_path, metadata):
+    (tmp_path / "app.py").write_text("# fixture\n" * 12)
+    record = build_codeql_flow_evidence(
+        [{"file": "app.py", "line": 1}, {"file": "app.py", "line": 12}],
+        "py/sql-injection", "2.20.0", tmp_path,
+    )
+    return {**metadata, "evidence_schema_version": EVIDENCE_SCHEMA_VERSION, "verified_evidence": [record]}
+
+
 class TestAdjudicationStatusMapping:
-    def test_exploitable_maps_to_confirmed(self):
+    def test_exploitable_maps_to_confirmed(self, tmp_path):
         orch = _orch()
         finding = _finding(
-            metadata={"adjudication": {"final_status": "exploitable"}}
+            metadata=_qualified(tmp_path, {"adjudication": {"final_status": "exploitable"}})
         )
         assert orch._derive_finding_status(finding) == "confirmed"
 
-    def test_confirmed_maps_to_confirmed(self):
+    def test_confirmed_maps_to_confirmed(self, tmp_path):
         orch = _orch()
         finding = _finding(
-            metadata={"adjudication": {"final_status": "confirmed"}}
+            metadata=_qualified(tmp_path, {"adjudication": {"final_status": "confirmed"}})
         )
         assert orch._derive_finding_status(finding) == "confirmed"
 
@@ -73,7 +83,7 @@ class TestAdjudicationStatusMapping:
         finding = _finding(
             metadata={"adjudication": {"final_status": "not_exploitable"}}
         )
-        assert orch._derive_finding_status(finding) == "false_positive"
+        assert orch._derive_finding_status(finding) == "conditional"
 
     def test_informational_maps_to_conditional(self):
         orch = _orch()
@@ -96,12 +106,12 @@ class TestAdversarialStatusPriority:
                 "adjudication": {"final_status": "exploitable"},
             }
         )
-        assert orch._derive_finding_status(finding) == "false_positive"
+        assert orch._derive_finding_status(finding) == "conditional"
 
-    def test_adversarial_confirmed(self):
+    def test_adversarial_confirmed(self, tmp_path):
         orch = _orch()
         finding = _finding(
-            metadata={"adversarial_verification": {"status": "confirmed"}}
+            metadata=_qualified(tmp_path, {"adversarial_verification": {"status": "confirmed"}})
         )
         assert orch._derive_finding_status(finding) == "confirmed"
 

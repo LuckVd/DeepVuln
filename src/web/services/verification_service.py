@@ -38,6 +38,7 @@ class ExploitabilityRating(str, Enum):
     EXPLOITABLE = "exploitable"
     LIKELY = "likely"
     NOT_EXPLOITABLE = "not_exploitable"
+    NEEDS_REVIEW = "needs_review"
 
 
 class VerificationService:
@@ -273,11 +274,11 @@ class VerificationService:
         rating_map = {
             ExploitabilityStatus.EXPLOITABLE: ExploitabilityRating.EXPLOITABLE,
             ExploitabilityStatus.CONDITIONAL: ExploitabilityRating.LIKELY,
-            ExploitabilityStatus.UNLIKELY: ExploitabilityRating.NOT_EXPLOITABLE,
+            ExploitabilityStatus.UNLIKELY: ExploitabilityRating.NEEDS_REVIEW,
             ExploitabilityStatus.NOT_EXPLOITABLE: ExploitabilityRating.NOT_EXPLOITABLE,
-            ExploitabilityStatus.NEEDS_REVIEW: ExploitabilityRating.NOT_EXPLOITABLE,
+            ExploitabilityStatus.NEEDS_REVIEW: ExploitabilityRating.NEEDS_REVIEW,
         }
-        return rating_map.get(status, ExploitabilityRating.NOT_EXPLOITABLE)
+        return rating_map.get(status, ExploitabilityRating.NEEDS_REVIEW)
 
 
 def create_verification_service(

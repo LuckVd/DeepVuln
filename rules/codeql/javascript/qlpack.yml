@@ -1,0 +1,5 @@
+name: deepvuln/javascript-custom
+version: 0.0.1
+description: DeepVuln custom JavaScript security queries (compiled against codeql/javascript-all)
+dependencies:
+  codeql/javascript-all: ^3.0.0

@@ -11,12 +11,226 @@ from src.layers.l3_analysis.call_graph.models import (
     CallGraph,
     CallNode,
     NodeType,
+    SanitizerDetectionMethod,
     TaintTraceResult,
     TaintTrackerConfig,
+    TransformScore,
+    TypeBasedScore,
 )
 from src.layers.l3_analysis.call_graph.taint_tracker import (
     TaintTracker,
 )
+
+# ============================================================
+# R03/R04 safety regressions (heuristic evidence is not verification)
+# ============================================================
+
+
+def _branch_graph(reverse=False, shared_entry=True):
+    graph = CallGraph()
+    names = ["sink", "a_escape", "z_raw", "entry"]
+    if not shared_entry:
+        names.append("other_entry")
+    for name in names:
+        graph.add_node(CallNode(
+            id=f"branch.py:{name}", name=name, file_path="branch.py", line=1,
+            is_entry_point=name.endswith("entry"), entry_point_type="HTTP",
+        ))
+    edges = [("a_escape", "sink"), ("z_raw", "sink"),
+             ("entry", "a_escape"),
+             ("entry" if shared_entry else "other_entry", "z_raw")]
+    for caller, callee in reversed(edges) if reverse else edges:
+        graph.add_edge(CallEdge(f"branch.py:{caller}", f"branch.py:{callee}", "branch.py:1"))
+    return graph
+
+
+class TestHeuristicSafetyRegressions:
+    def test_legacy_reachable_object_never_confirms_exploitability(self):
+        result = TaintTraceResult(is_reachable=True, is_sanitized=False, confidence=1.0)
+        assert result.is_exploitable is False
+        assert result.to_dict()["is_exploitable"] is False
+
+    def test_constant_argument_call_reachability_is_only_a_hint(self):
+        graph = CallGraph()
+        for name in ("entry", "sink"):
+            graph.add_node(CallNode(f"constant.py:{name}", name, "constant.py", 1,
+                                    is_entry_point=name == "entry"))
+        graph.add_edge(CallEdge("constant.py:entry", "constant.py:sink", "constant.py:2"))
+        result = TaintTracker().trace_from_sink(
+            graph, "constant.py", "sink", vuln_type="cmdi",
+            source_code_map={"constant.py": "def entry():\n    sink('constant')\ndef sink(value):\n    eval(value)\n"},
+        )
+        assert result.is_reachable
+        assert not result.is_exploitable
+        assert result.dataflow_status == "unknown"
+        assert result.analysis_semantics == "heuristic_call_graph"
+
+    @pytest.mark.parametrize("body", [
+        "    value = request.args.get('x')\n    value = 'constant'\n    eval(value)",
+        "    eval(value)\n    value = request.args.get('x')",
+        "    value = request.args.get('x')\n    eval(value)",
+    ])
+    def test_regex_is_never_verified_dataflow(self, body):
+        result = TaintTracker().trace_from_sink(
+            CallGraph(), "regex.py", "handler", vuln_type="cmdi",
+            source_code_map={"regex.py": "def handler():\n" + body},
+        )
+        assert not result.is_exploitable
+        assert not result.is_sanitized
+        assert result.dataflow_status == "unknown"
+        assert result.sanitization_status == "unknown"
+        assert result.coverage == "unknown"
+        assert result.limitations
+
+    @pytest.mark.parametrize("shared_entry", [True, False])
+    def test_both_branches_survive_shared_entry_and_caller_order(self, shared_entry):
+        tracker = TaintTracker()
+        source = {"branch.py": "def a_escape(value):\n    return value\n"}
+        results = [tracker.trace_from_sink(_branch_graph(reverse, shared_entry), "branch.py", "sink",
+                                           source_code_map=source) for reverse in (False, True)]
+        assert results[0].to_dict() == results[1].to_dict()
+        paths = [r for r in results[0].path_records if r.termination == "entry_point"]
+        assert len(paths) == 2  # Node-only visited pruning must not erase a path.
+        by_middle = {p.path[1]: p for p in paths}
+        assert by_middle["branch.py:a_escape"].sanitizers
+        assert by_middle["branch.py:z_raw"].sanitizers == []
+        assert not results[0].is_sanitized
+        assert results[0].effective_sanitizer is None
+        assert not results[0].is_exploitable
+        assert results[0].to_dict()["path_records"][0]["sanitizers"]
+
+    def test_sanitizer_on_dead_branch_never_leaks_to_reachable_path(self):
+        graph = _branch_graph()
+        graph.nodes["branch.py:a_escape"].is_entry_point = False
+        graph._caller_index["branch.py:a_escape"] = []
+        result = TaintTracker().trace_from_sink(
+            graph, "branch.py", "sink",
+            source_code_map={"branch.py": "def a_escape(value):\n    return value\n"},
+        )
+        assert result.is_reachable
+        assert "branch.py:z_raw" in result.path
+        assert result.sanitizers == []
+        assert not result.is_sanitized
+        assert any(p.sanitizers for p in result.path_records)
+
+    def test_suspected_sanitizer_never_excludes_a_path(self):
+        graph = _branch_graph()
+        graph._caller_index["branch.py:sink"] = ["branch.py:a_escape"]
+        result = TaintTracker().trace_from_sink(
+            graph, "branch.py", "sink",
+            source_code_map={"branch.py": "def a_escape(value):\n    return value\n"},
+        )
+        assert result.sanitizers
+        assert result.is_sanitized is False
+        assert result.effective_sanitizer is None
+        assert result.sanitization_status == "unknown"
+
+    def test_cycles_terminate_without_erasing_the_exit_path(self):
+        graph = _branch_graph()
+        graph.add_edge(CallEdge("branch.py:sink", "branch.py:a_escape", "branch.py:3"))
+        result = TaintTracker().trace_from_sink(graph, "branch.py", "sink")
+        assert result.is_reachable
+        assert any(p.termination == "cycle" for p in result.path_records)
+        assert result.coverage == "unknown"
+        assert result.states_explored <= 1000
+        assert not result.is_exploitable
+
+    @pytest.mark.parametrize("budget", [0, 1, 3])
+    def test_path_state_budget_is_strict_and_order_independent(self, budget):
+        config = TaintTrackerConfig(max_path_states=budget)
+        results = [TaintTracker(config).trace_from_sink(_branch_graph(reverse), "branch.py", "sink")
+                   for reverse in (False, True)]
+        assert results[0].to_dict() == results[1].to_dict()
+        assert results[0].coverage == "truncated"
+        assert results[0].states_explored <= budget
+        assert "path_state_limit" in results[0].limitations
+        assert not results[0].is_exploitable
+
+    def test_depth_limit_is_not_evidence_of_absence(self):
+        result = TaintTracker(TaintTrackerConfig(max_path_length=1)).trace_from_sink(
+            _branch_graph(), "branch.py", "sink")
+        assert result.coverage == "truncated"
+        assert not result.is_reachable
+        assert all(len(p.path) - 1 <= 1 for p in result.path_records)
+        assert any(p.termination == "depth_limit" for p in result.path_records)
+        assert result.dataflow_status == "unknown"
+
+    def test_regex_hint_does_not_swallow_call_graph_paths(self):
+        graph = _branch_graph()
+        result = TaintTracker().trace_from_sink(
+            graph, "branch.py", "sink", vuln_type="cmdi",
+            source_code_map={"branch.py": "def sink():\n    eval(request.args.get('x'))\n"},
+        )
+        assert result.analysis_semantics == "heuristic_combined"
+        assert len([p for p in result.path_records if p.termination == "entry_point"]) == 2
+        assert any(p.termination == "regex_hint" for p in result.path_records)
+        assert result.coverage == "unknown"
+        assert not result.is_exploitable
+
+    def test_missing_graph_node_is_explicitly_unknown(self):
+        graph = _branch_graph()
+        graph.add_edge(CallEdge("branch.py:missing", "branch.py:sink", "branch.py:4"))
+        result = TaintTracker().trace_from_sink(graph, "branch.py", "sink")
+        assert result.coverage == "unknown"
+        assert "missing_graph_node" in result.limitations
+        assert any(p.termination == "missing_node" for p in result.path_records)
+        assert result.is_reachable
+
+    def test_broad_graph_queue_and_records_have_a_path_state_bound(self):
+        graph = CallGraph()
+        graph.add_node(CallNode("wide.py:sink", "sink", "wide.py", 1))
+        for i in range(100):
+            node_id = f"wide.py:entry_{i:03}"
+            graph.add_node(CallNode(node_id, f"entry_{i:03}", "wide.py", 1,
+                                    is_entry_point=True))
+            graph.add_edge(CallEdge(node_id, "wide.py:sink", "wide.py:2"))
+        result = TaintTracker(TaintTrackerConfig(max_path_states=4)).trace_from_sink(
+            graph, "wide.py", "sink")
+        assert result.states_explored == 4
+        assert len(result.path_records) <= 4
+        assert len([p for p in result.path_records if p.termination == "entry_point"]) == 3
+        assert result.coverage == "truncated"
+        assert result.is_reachable  # Reachability and incomplete coverage coexist.
+
+    @pytest.mark.parametrize("legacy_cap", [0, 1, 3])
+    def test_legacy_node_budget_also_caps_path_states(self, legacy_cap):
+        result = TaintTracker(TaintTrackerConfig(max_nodes_visited=legacy_cap)).trace_from_sink(
+            _branch_graph(), "branch.py", "sink")
+        assert result.states_explored <= legacy_cap
+        assert result.coverage == "truncated"
+        assert "path_state_limit" in result.limitations
+
+    def test_sanitizer_candidates_serialize_unknown_effectiveness(self):
+        import json
+
+        tracker = TaintTracker()
+        node = CallNode("hint.py:escape", "escape", "hint.py", 3)
+        candidates = [
+            tracker._create_sanitizer_match(
+                node, TransformScore(is_sanitizer=True, confidence=1.0),
+                SanitizerDetectionMethod.TRANSFORM_ANALYSIS),
+            tracker._create_sanitizer_match_from_type(
+                node, TypeBasedScore(is_sanitizer=True, confidence=1.0),
+                SanitizerDetectionMethod.TYPE_BASED),
+            tracker._create_semantic_sanitizer_match(node),
+        ]
+        payload = json.loads(json.dumps([s.to_dict() for s in candidates]))
+        assert all(s["effectiveness"] == "unknown" for s in payload)
+        assert all(s["function_id"] == node.id for s in payload)
+        assert all(s["location"] == {"file": "hint.py", "line": 3} for s in payload)
+        assert not tracker._is_sanitized(candidates)
+        assert tracker._find_effective_sanitizer(candidates) is None
+
+    def test_exhausted_graph_still_has_unknown_dataflow_and_safety(self):
+        graph = CallGraph()
+        graph.add_node(CallNode("alone.py:sink", "sink", "alone.py", 1))
+        result = TaintTracker().trace_from_sink(graph, "alone.py", "sink")
+        assert result.coverage == "modeled_graph_complete"
+        assert result.dataflow_status == "unknown"
+        assert result.sanitization_status == "unknown"
+        assert "call_graph_may_be_incomplete" in result.limitations
+        assert result.to_dict()["evidence_schema_version"] == 2
+
 
 # ============================================================
 # Fixtures
@@ -255,12 +469,9 @@ class TestSanitizerDetection:
             source_code_map=sample_source_code_map,
         )
 
-        # If sanitizers found with sufficient confidence
-        if result.sanitizers:
-            assert result.is_sanitized == any(
-                s.combined_confidence >= tracker.config.sanitizer_confidence_threshold
-                for s in result.sanitizers
-            )
+        # Candidate confidence cannot establish context-specific sanitization.
+        assert result.is_sanitized is False
+        assert result.sanitization_status == "unknown"
 
     def test_effective_sanitizer_identified(self, sample_graph, sample_source_code_map):
         """Test that effective sanitizer is identified."""
@@ -272,9 +483,7 @@ class TestSanitizerDetection:
             source_code_map=sample_source_code_map,
         )
 
-        if result.is_sanitized:
-            assert result.effective_sanitizer is not None
-            assert result.effective_sanitizer.combined_confidence > 0
+        assert result.effective_sanitizer is None
 
     def test_no_sanitizer_on_vulnerable_path(self, sample_graph, sample_source_code_map):
         """Test that vulnerable paths have no sanitizers."""
@@ -297,8 +506,8 @@ class TestSanitizerDetection:
 class TestExploitabilityAssessment:
     """Tests for exploitability assessment."""
 
-    def test_reachable_unsanitized_is_exploitable(self, sample_graph, sample_source_code_map):
-        """Test that reachable+unsanitized = exploitable."""
+    def test_reachable_unsanitized_remains_unconfirmed(self, sample_graph, sample_source_code_map):
+        """Call reachability without a sanitizer is not verified dataflow."""
         tracker = TaintTracker()
         result = tracker.trace_from_sink(
             graph=sample_graph,
@@ -307,8 +516,9 @@ class TestExploitabilityAssessment:
             source_code_map=sample_source_code_map,
         )
 
-        if result.is_reachable and not result.is_sanitized:
-            assert result.is_exploitable is True
+        assert result.is_reachable
+        assert not result.is_sanitized
+        assert result.is_exploitable is False
 
     def test_sanitized_is_not_exploitable(self, sample_graph, sample_source_code_map):
         """Test that sanitized paths are not exploitable."""

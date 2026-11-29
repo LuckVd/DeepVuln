@@ -1,7 +1,7 @@
 """
 Taint tracking scorer.
 
-Evaluates exploitability based on call graph taint tracking with sanitizer detection.
+Prioritizes review using heuristic call-graph reachability and sanitizer hints.
 """
 
 from src.core.logger.logger import get_logger
@@ -21,11 +21,9 @@ class TaintTrackingScorer:
         """
         Score based on taint tracking evidence.
 
-        Scoring logic:
-        - is_exploitable = True → 0.9-1.0
-        - is_reachable + not_sanitized → 0.7-0.9
-        - is_sanitized → 0.0-0.2
-        - not_reachable → 0.0
+        Call-graph reachability contributes a heuristic priority score only.
+        Neither legacy exploitable flags nor suspected sanitizer names prove
+        data flow or safety. Unreachable means no path was found, not safety.
         """
         if not taint_trace_result:
             return DimensionScore(
@@ -62,42 +60,20 @@ class TaintTrackingScorer:
                 },
             )
 
-        evidence = {
-            "is_reachable": taint_trace_result.is_reachable,
-            "is_sanitized": taint_trace_result.is_sanitized,
-            "is_exploitable": taint_trace_result.is_exploitable,
-            "path_length": taint_trace_result.path_length,
+        # Preserve suspected sanitizer/source hints for review, but never
+        # promote heuristic tracker fields to positive or negative proof.
+        evidence = taint_trace_result.to_dict()
+        evidence.update({
+            "semantic_kind": "heuristic_reachability",
+            "is_sanitized": False,
+            "is_exploitable": False,
             "sanitizer_count": len(taint_trace_result.sanitizers),
-        }
+        })
 
-        # Calculate score
-        if taint_trace_result.is_exploitable:
-            # Direct exploitable - highest score
-            score = 0.95
-            # Adjust for path length (shorter = higher)
-            path_factor = max(0.8, 1.0 - (taint_trace_result.path_length * 0.02))
-            score = score * path_factor
-            confidence = taint_trace_result.confidence
-
-        elif taint_trace_result.is_sanitized:
-            # Sanitizer detected - low exploitability
-            if taint_trace_result.effective_sanitizer:
-                eff = taint_trace_result.effective_sanitizer
-                if eff.combined_confidence > 0.8:
-                    score = 0.0
-                else:
-                    score = 0.2
-            else:
-                score = 0.1
-            confidence = taint_trace_result.confidence
-
-        elif taint_trace_result.is_reachable:
-            # Reachable but sanitizer status unclear
+        if taint_trace_result.is_reachable:
             score = 0.6
             confidence = taint_trace_result.confidence * 0.8
-
         else:
-            # Not reachable from entry points
             score = 0.0
             confidence = taint_trace_result.confidence
 

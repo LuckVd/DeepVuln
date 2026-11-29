@@ -16,10 +16,10 @@ Integration Point:
 """
 
 import logging
-import re
 from dataclasses import dataclass
 from enum import Enum
 
+from src.layers.l3_analysis.evidence_policy import has_confirming_evidence, has_exclusion_evidence
 from src.layers.l3_analysis.models import Finding, SeverityLevel
 
 
@@ -87,20 +87,6 @@ class VerificationGatekeeper:
         self.verification_threshold = verification_threshold
         self.logger = logging.getLogger(__name__)
 
-        # Define and compile regex patterns here (not at class level)
-        # Simplified patterns to avoid character class issues
-        false_positive_patterns = [
-            (r"return\s+['\"]", "Only returns string"),
-            (r"logger\.", "Only logging statement"),
-            (r"^//", "Only comment"),
-            (r"^\w+\s*=\s*[\"\'].*[\"\']", "Only string assignment"),
-        ]
-
-        self._false_positive_regex = [
-            (re.compile(pattern, re.MULTILINE), desc)
-            for pattern, desc in false_positive_patterns
-        ]
-
     def should_verify(self, finding: Finding) -> GatekeeperResult:
         """
         Determine if a finding needs adversarial verification.
@@ -121,10 +107,10 @@ class VerificationGatekeeper:
 
         # Check 2: Strong evidence + high confidence
         if finding.confidence >= 0.9:
-            if self._has_strong_evidence(finding):
+            if has_confirming_evidence(finding):
                 return GatekeeperResult(
                     decision=AutoDecision.CONFIRMED,
-                    reason="Strong evidence (PoC) with high confidence - auto-confirm",
+                    reason="Validated matching tool evidence with high confidence - auto-confirm",
                     should_verify=False,
                 )
 
@@ -173,32 +159,9 @@ class VerificationGatekeeper:
         Returns:
             True if clear false positive.
         """
-        snippet = (finding.location.snippet or "").strip()
-        desc = (finding.description or "").lower()
-        title = (finding.title or "").lower()
-
-        # Check code snippet patterns
-        for regex, pattern_desc in self._false_positive_regex:
-            if regex.search(snippet):
-                return True
-
-        # Check description for "no actual" patterns
-        no_execution_indicators = [
-            "no actual",
-            "only returns",
-            "only constructs",
-            "not executed",
-            "not called",
-            "comment only",
-            "variable only",
-        ]
-
-        combined_text = desc + " " + title
-        for indicator in no_execution_indicators:
-            if indicator in combined_text:
-                return True
-
-        return False
+        # A return/assignment/log statement may carry data onward to a sink.
+        # Neither snippets nor model-written prose prove whole-path safety.
+        return has_exclusion_evidence(finding)
 
     def _has_strong_evidence(self, finding: Finding) -> bool:
         """
@@ -215,18 +178,8 @@ class VerificationGatekeeper:
         Returns:
             True if strong evidence found.
         """
-        if finding.metadata:
-            if finding.metadata.get("working_poc"):
-                return True
-            if finding.metadata.get("exploit_proven"):
-                return True
-            poc = finding.metadata.get("poc")
-            # Structured PoC record (dict/bool) counts; a plain string does not,
-            # to avoid trusting prose like poc="see description".
-            if poc and not isinstance(poc, str):
-                return True
-
-        return False
+        # PoC instructions/booleans are proposals, not a trusted execution result.
+        return has_confirming_evidence(finding)
 
     def _is_dataflow_backed(self, finding: Finding) -> bool:
         """Check whether the finding's exploitability is backed by a real
@@ -236,7 +189,7 @@ class VerificationGatekeeper:
         metadata, so it cannot be faked by LLM prose. A LLM-only override of
         EXPLOITABLE leaves this False, so it still requires verification.
         """
-        return bool((finding.metadata or {}).get("dataflow_backed"))
+        return has_confirming_evidence(finding)
 
     def auto_decide(self, finding: Finding, reason: str) -> str:
         """
@@ -249,9 +202,9 @@ class VerificationGatekeeper:
         Returns:
             Status string: "confirmed", "false_positive", "needs_review".
         """
-        if "auto-confirm" in reason.lower() or "strong evidence" in reason.lower():
+        if has_confirming_evidence(finding) and ("auto-confirm" in reason.lower() or "strong evidence" in reason.lower()):
             return "confirmed"
-        elif "false positive" in reason.lower():
+        elif has_exclusion_evidence(finding) and "false positive" in reason.lower():
             return "false_positive"
         elif "needs review" in reason.lower():
             return "needs_review"

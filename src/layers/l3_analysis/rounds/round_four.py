@@ -28,6 +28,14 @@ from src.layers.l3_analysis.call_graph import (
     TaintTracker,
     TaintTrackerConfig,
 )
+from src.layers.l3_analysis.evidence_policy import (
+    EVIDENCE_SCHEMA_VERSION,
+    flow_matches_finding,
+    has_confirming_evidence,
+    has_exclusion_evidence,
+    invalidate_legacy_verdict,
+    is_validated_flow_evidence,
+)
 from src.layers.l3_analysis.models import Finding, SeverityLevel
 from src.layers.l3_analysis.prompts.exploitability import (
     build_exploitability_prompt,
@@ -735,12 +743,7 @@ class RoundFourExecutor:
         return "xss"
 
     def _persist_evidence_to_finding(self, finding, taint_trace_result, reachability_result) -> None:
-        """Write precise structured evidence onto the finding.
-
-        Grounds downstream AI adjudication / reports / exports in real
-        source→sink × reachability × sanitizer evidence (uses the reserved
-        finding.taint_analysis and finding.cpg_path fields).
-        """
+        """Persist heuristic context with explicit limitations, never as proof."""
         try:
             if taint_trace_result is not None:
                 sanitizers = [
@@ -748,6 +751,7 @@ class RoundFourExecutor:
                     for s in (taint_trace_result.sanitizers or [])
                 ]
                 finding.taint_analysis = {
+                    **taint_trace_result.to_dict(),
                     "source": taint_trace_result.source_id,
                     "sink": taint_trace_result.sink_id,
                     "path": taint_trace_result.call_chain or taint_trace_result.path,
@@ -757,12 +761,19 @@ class RoundFourExecutor:
                         if taint_trace_result.effective_sanitizer else None
                     ),
                     "is_reachable": taint_trace_result.is_reachable,
-                    "is_sanitized": taint_trace_result.is_sanitized,
-                    "is_exploitable": taint_trace_result.is_exploitable,
+                    "is_sanitized": False,
+                    "is_exploitable": False,
+                    "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+                    "dataflow_status": "unknown",
+                    "sanitization_status": "unknown",
                     "confidence": taint_trace_result.confidence,
                 }
             if reachability_result is not None:
                 finding.cpg_path = {
+                    "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+                    "semantic_kind": "call_reachability",
+                    "verification_status": "unverified",
+                    "limitations": ["call_edges_are_not_value_flow"],
                     "entry_point": reachability_result.source_id,
                     "sink": reachability_result.target_id,
                     "path": reachability_result.call_chain or reachability_result.path,
@@ -788,6 +799,16 @@ class RoundFourExecutor:
             ExploitabilityResult with verification details.
         """
         finding = candidate.finding
+        # Re-run verification rather than inheriting a legacy/checkpoint flag.
+        invalidate_legacy_verdict(finding, self.source_path)
+        finding.metadata["dataflow_backed"] = False
+        finding.metadata["verified_evidence"] = []
+        finding.metadata["evidence_schema_version"] = EVIDENCE_SCHEMA_VERSION
+        flow_record = self._extract_codeql_dataflow_dict(candidate)
+        if is_validated_flow_evidence(flow_record, self.source_path):
+            finding.metadata["verified_evidence"] = [flow_record]
+            finding.metadata["requires_revalidation"] = False
+            finding.metadata["dataflow_backed"] = True
 
         # P5-01e C3: Add null check for location
         if not finding.location:
@@ -905,8 +926,8 @@ class RoundFourExecutor:
                 # and to ignore LLM-only overrides that lack dataflow backing.
                 if finding.metadata is None:
                     finding.metadata = {}
-                finding.metadata["dataflow_backed"] = (
-                    multi_score.confirming_evidence_count >= 1
+                finding.metadata["dataflow_backed"] = has_confirming_evidence(
+                    finding, self.source_path
                 )
 
                 # Build reasoning from multi-dim evidence
@@ -946,22 +967,14 @@ class RoundFourExecutor:
 
         # Fallback: use taint tracking results directly if available
         if status is None and taint_trace_result is not None:
-            if taint_trace_result.is_reachable:
-                if taint_trace_result.is_sanitized:
-                    status = ExploitabilityStatus.NOT_EXPLOITABLE
-                    reasoning = (
-                        f"Taint tracking: sanitizer on path: "
-                        f"{taint_trace_result.effective_sanitizer.function_name if taint_trace_result.effective_sanitizer else 'unknown'}"
-                    )
-                else:
-                    status = ExploitabilityStatus.EXPLOITABLE
-                    reasoning = (
-                        f"Taint tracking: exploitable (reachable from "
-                        f"{taint_trace_result.entry_point_type} entry point)"
-                    )
-            else:
-                status = ExploitabilityStatus.UNLIKELY
-                reasoning = "Taint tracking: not reachable from entry points"
+            status = (
+                ExploitabilityStatus.CONDITIONAL if taint_trace_result.is_reachable
+                else ExploitabilityStatus.NEEDS_REVIEW
+            )
+            reasoning = (
+                "Heuristic call/regex trace only; value propagation and sanitizer "
+                "applicability are unverified. No automatic confirmation or exclusion."
+            )
             confidence = taint_trace_result.confidence
 
         # Final fallback: static assessment
@@ -1006,25 +1019,15 @@ class RoundFourExecutor:
                     f"LLM assessment result: {status.value} (confidence: {confidence})"
                 )
 
-        # Phase 18/P6: severity floor — a critical/high finding must never be
-        # auto-dismissed as NOT_EXPLOITABLE. NOT_EXPLOITABLE is a strong negative
-        # (a miss). When static evidence is thin (no CodeQL, or the finding's
-        # location.function doesn't match the call graph so taint/reachability
-        # trace fails), multi-dim scoring can collapse to NOT_EXPLOITABLE even
-        # for a confirmed RCE. Downgrade to UNLIKELY so it stays for human review.
-        # Applied before downstream severity/confidence calcs so they see the fix.
-        if status == ExploitabilityStatus.NOT_EXPLOITABLE:
-            sev = (
-                finding.severity.value
-                if hasattr(finding.severity, "value")
-                else str(finding.severity)
-            )
-            if sev in ("critical", "high"):
-                status = ExploitabilityStatus.UNLIKELY
-                reasoning = (reasoning + " | " if reasoning else "") + (
-                    "Severity floor (P6): critical/high finding not auto-dismissed "
-                    "as not-exploitable despite thin static evidence — kept for review."
-                )
+        # One gate after ALL producers (including LLM and fallback), for every
+        # severity. Scores and model assertions cannot create evidence semantics.
+        if status == ExploitabilityStatus.EXPLOITABLE and not has_confirming_evidence(finding, self.source_path):
+            status = ExploitabilityStatus.NEEDS_REVIEW
+            reasoning += " | Confirmation withheld: no validated matching evidence."
+        if status in (ExploitabilityStatus.NOT_EXPLOITABLE, ExploitabilityStatus.UNLIKELY) and not has_exclusion_evidence(finding):
+            status = ExploitabilityStatus.NEEDS_REVIEW
+            reasoning += " | Exclusion withheld: no verified blocking evidence."
+        finding.metadata["dataflow_backed"] = has_confirming_evidence(finding, self.source_path)
 
         # Determine severity adjustment
         severity_adjustment = self._calculate_severity_adjustment(
@@ -1226,55 +1229,15 @@ class RoundFourExecutor:
         """
         reasoning_parts = []
 
-        # === Priority 1: Check CodeQL dataflow results ===
-        codeql_finding = self._get_codeql_dataflow(finding)
-        if codeql_finding:
-            # CodeQL confirmed this vulnerability with dataflow analysis
-            reasoning_parts.append("CodeQL CONFIRMED taint flow.")
-
-            # Extract dataflow info from CodeQL result
-            codeql_info = self._extract_codeql_dataflow_info(codeql_finding)
-            if codeql_info:
-                has_source = codeql_info.get("has_user_source", False)
-                has_sink = codeql_info.get("has_dangerous_sink", True)
-                sanitizers = codeql_info.get("sanitizers", [])
-
-                if has_source and has_sink:
-                    if sanitizers:
-                        reasoning_parts.append(
-                            f"Source → Sink confirmed, but {len(sanitizers)} sanitizer(s) detected."
-                        )
-                        return (
-                            ExploitabilityStatus.CONDITIONAL,
-                            0.70,
-                            " | ".join(reasoning_parts) + " | Sanitizers may reduce exploitability."
-                        )
-                    else:
-                        # Full taint path from user input to dangerous sink
-                        source_desc = codeql_info.get("source_description", "user input")
-                        sink_desc = codeql_info.get("sink_description", "dangerous operation")
-                        reasoning_parts.append(
-                            f"Full path: {source_desc} → {sink_desc}"
-                        )
-                        return (
-                            ExploitabilityStatus.EXPLOITABLE,
-                            0.90,  # CodeQL confirmation has higher confidence
-                            " | ".join(reasoning_parts) + " | HIGH CONFIDENCE - CodeQL confirmed exploitable."
-                        )
-                elif has_source:
-                    reasoning_parts.append("User-controlled source found, but sink unclear.")
-                    return (
-                        ExploitabilityStatus.UNLIKELY,
-                        0.45,
-                        " | ".join(reasoning_parts)
-                    )
-                elif has_sink:
-                    reasoning_parts.append("Dangerous sink found, but source unclear.")
-                    return (
-                        ExploitabilityStatus.NEEDS_REVIEW,
-                        0.50,
-                        " | ".join(reasoning_parts)
-                    )
+        # Only a matching, versioned tool path may establish flow semantics.
+        if self._get_validated_codeql_flow(finding):
+            return (
+                ExploitabilityStatus.EXPLOITABLE, 0.90,
+                "Validated CodeQL taint-flow evidence for this rule, sink and source snapshot; "
+                "tool-modeled result, not runtime reproduction.",
+            )
+        if self._get_codeql_dataflow(finding):
+            reasoning_parts.append("CodeQL alert exists, but matching flow evidence is unverified.")
 
         # === Priority 2: Static analysis (fallback) ===
         # Check 1: Is this code reachable from external entry points?
@@ -1338,16 +1301,16 @@ class RoundFourExecutor:
                 )
             else:
                 return (
-                    ExploitabilityStatus.NOT_EXPLOITABLE,
+                    ExploitabilityStatus.NEEDS_REVIEW,
                     0.25,
-                    reasoning_base + " | No user-controlled input path found."
+                    reasoning_base + " | No input flow proven; absence of markers is not safety evidence."
                 )
 
         if call_chain.is_entry_point and user_controlled:
             return (
-                ExploitabilityStatus.EXPLOITABLE,
-                0.85,
-                reasoning_base + " | REAL VULNERABILITY - externally reachable with user input."
+                ExploitabilityStatus.CONDITIONAL,
+                0.60,
+                reasoning_base + " | Supporting hints only: source-to-sink value binding is unverified."
             )
 
         # Default: needs review
@@ -1370,33 +1333,18 @@ class RoundFourExecutor:
         Returns:
             SeverityAdjustment if adjustment is needed, None otherwise.
         """
+        # Missing entrypoints/input markers are analysis gaps, not proof that
+        # risk is lower. Preserve severity while evidence is unresolved.
+        if status in (ExploitabilityStatus.NEEDS_REVIEW, ExploitabilityStatus.CONDITIONAL, ExploitabilityStatus.UNLIKELY):
+            return None
         factors = []
         new_severity = original_severity
         reason = ""
 
-        # Factor 1: No entry point
-        if call_chain and not call_chain.is_entry_point and not call_chain.callers:
-            rule = self.DOWNGRADE_RULES["no_entry_point"]
-            new_severity = rule["new_severity"]
-            reason = rule["reason"]
-            factors.append("no_entry_point")
-
-        # Factor 2: Internal config source
-        elif self._has_only_config_sources(data_flow):
-            rule = self.DOWNGRADE_RULES["internal_config_source"]
-            new_severity = rule["new_severity"]
-            reason = rule["reason"]
-            factors.append("internal_config_source")
-
-        # Factor 3: Trusted source
-        elif self._has_only_trusted_sources(data_flow):
-            rule = self.DOWNGRADE_RULES["trusted_source"]
-            new_severity = rule["new_severity"]
-            reason = rule["reason"]
-            factors.append("trusted_source")
-
-        # Factor 4: Based on exploitability status
-        elif status == ExploitabilityStatus.NOT_EXPLOITABLE:
+        # Unbound input markers and missing heuristic call edges cannot
+        # contradict a verified tool flow, either. Only a gated negative
+        # conclusion may justify a safety-based severity adjustment.
+        if status == ExploitabilityStatus.NOT_EXPLOITABLE:
             new_severity = SeverityLevel.INFO
             reason = "Vulnerability is not exploitable"
             factors.append("not_exploitable")
@@ -1421,7 +1369,13 @@ class RoundFourExecutor:
         candidate: VulnerabilityCandidate,
         result: ExploitabilityResult,
     ) -> None:
-        """Apply verification result to a candidate."""
+        """Apply a result without allowing callers to bypass the evidence gate."""
+        if result.status == ExploitabilityStatus.EXPLOITABLE and not has_confirming_evidence(candidate.finding, self.source_path):
+            result.status = ExploitabilityStatus.NEEDS_REVIEW
+            result.severity_adjustment = None
+        if result.status in (ExploitabilityStatus.NOT_EXPLOITABLE, ExploitabilityStatus.UNLIKELY) and not has_exclusion_evidence(candidate.finding):
+            result.status = ExploitabilityStatus.NEEDS_REVIEW
+            result.severity_adjustment = None
         # Add evidence
         candidate.add_evidence("exploitability_verification", {
             "status": result.status.value,
@@ -1476,7 +1430,17 @@ class RoundFourExecutor:
 
         # P6-04c: Store taint analysis report on finding
         if result.taint_analysis_report:
-            candidate.finding.taint_analysis = result.taint_analysis_report.to_dict()
+            candidate.finding.metadata["taint_report_audit"] = result.taint_analysis_report.to_dict()
+            # Do not overwrite the structured heuristic paths/limitations with
+            # a report synthesized from unbound markers.
+            if candidate.finding.taint_analysis is None:
+                candidate.finding.taint_analysis = {
+                    "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+                    "analysis_semantics": "heuristic_markers",
+                    "dataflow_status": "unknown", "sanitization_status": "unknown",
+                    "is_exploitable": False, "is_sanitized": False,
+                    "limitations": ["markers_do_not_prove_value_flow"],
+                }
 
         # Update confidence
         if result.confidence >= 0.8:
@@ -1510,25 +1474,56 @@ class RoundFourExecutor:
         if not codeql_finding:
             return None
 
-        # Extract metadata
+        verified = self._get_validated_codeql_flow(candidate.finding)
+        if verified is not None:
+            return verified
+        # Retain legacy tool hints for prioritization, never confirmation.
         metadata = codeql_finding.metadata or {}
-
-        # Audit 2026-09 fix: derive has_sink from real path evidence instead
-        # of hardcoding True. With the SARIF codeFlows extraction now
-        # populating metadata["path"], a complete source→sink path implies
-        # the sink (last path location). Findings without path data keep
-        # has_sink only when an explicit sinks list exists — a bare CodeQL
-        # alert no longer counts as dataflow-grade confirming evidence.
-        has_sink = bool(metadata.get("sinks")) or bool(metadata.get("path"))
-
-        # Convert to format expected by CodeQLScorer
         return {
-            "has_source": metadata.get("has_dataflow", False) or bool(metadata.get("sources")),
-            "has_sink": has_sink,
+            "has_source": bool(metadata.get("sources")) or metadata.get("has_dataflow") is True,
+            "has_sink": bool(metadata.get("sinks")) or len(metadata.get("path", [])) >= 2,
             "has_sanitizer": bool(metadata.get("sanitizers")),
-            "sanitizer_effectiveness": metadata.get("sanitizer_effectiveness", "none"),
             "path_length": len(metadata.get("path", [])),
+            "verification_status": "unverified",
         }
+
+    def _get_validated_codeql_flow(self, finding: Finding) -> dict[str, Any] | None:
+        if finding.location is None:
+            return None
+        # The legacy file:line index is intentionally lossy and supports fuzzy
+        # display hints. Proof lookup must inspect every exact-location result.
+        results = self._codeql_results or list(self._codeql_index.values())
+        matches = []
+        for codeql_finding in results:
+            location = codeql_finding.location
+            if (
+                codeql_finding.source != "codeql" or location is None
+                or location.file != finding.location.file
+                or location.line != finding.location.line
+            ):
+                continue
+            metadata = codeql_finding.metadata or {}
+            # Conflicting tool annotations still require review.
+            if metadata.get("sanitizers"):
+                continue
+            records = metadata.get("flow_evidence", [])
+            if not isinstance(records, list):
+                continue
+            for record in records:
+                if (
+                    is_validated_flow_evidence(record, self.source_path)
+                    and record.get("rule_id") == codeql_finding.rule_id
+                    and flow_matches_finding(record, codeql_finding)
+                    and flow_matches_finding(record, finding)
+                ):
+                    matches.append(record)
+        if not matches:
+            return None
+        # Prefer the exact rule over compatible-CWE matches, then use stable
+        # content identity so result/thread ordering cannot select the proof.
+        return min(matches, key=lambda record: (
+            record["rule_id"] != finding.rule_id, record["rule_id"], record["evidence_id"],
+        ))
 
     def _extract_codeql_dataflow_info(self, codeql_finding: Finding) -> dict[str, Any]:
         """Extract dataflow information from a CodeQL finding.

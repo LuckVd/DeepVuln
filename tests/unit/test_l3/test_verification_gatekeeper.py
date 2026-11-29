@@ -11,6 +11,11 @@ Tests cover:
 
 import pytest
 
+from src.layers.l3_analysis.evidence_policy import (
+    EVIDENCE_SCHEMA_VERSION,
+    build_codeql_flow_evidence,
+)
+
 from src.layers.l3_analysis.models import (
     CodeLocation,
     Finding,
@@ -23,6 +28,24 @@ from src.layers.l3_analysis.verification.verification_gatekeeper import (
     AutoDecision,
     should_verify_finding,
 )
+
+
+@pytest.fixture
+def qualified_finding(tmp_path):
+    (tmp_path / "test.py").write_text("value = input()\n" + "# flow\n" * 8 + "eval(value)\n")
+    record = build_codeql_flow_evidence(
+        path=[{"file": "test.py", "line": 1}, {"file": "test.py", "line": 10}],
+        rule_id="py/code-injection", tool_version="2.20.0", source_path=tmp_path,
+    )
+    assert record is not None
+    return Finding(
+        id="validated-flow", rule_id="py/code-injection",
+        type=FindingType.VULNERABILITY, severity=SeverityLevel.HIGH,
+        confidence=0.95, exploitability="exploitable", title="Code injection",
+        description="Tool-reported taint flow", source="codeql",
+        location=CodeLocation(file="test.py", line=10),
+        metadata={"evidence_schema_version": EVIDENCE_SCHEMA_VERSION, "verified_evidence": [record]},
+    )
 
 
 class TestVerificationGatekeeper:
@@ -62,30 +85,30 @@ class TestFalsePositiveDetection:
             source="agent",
         )
 
-    def test_return_only_string_rejected(self):
-        """Test finding with only return statement is rejected."""
+    def test_return_only_string_requires_verification(self):
+        """A returned string can flow into a downstream sink."""
         gatekeeper = VerificationGatekeeper()
 
         finding = self.make_finding('return "File: " + filename')
 
         result = gatekeeper.should_verify(finding)
 
-        assert result.decision == AutoDecision.FALSE_POSITIVE
-        assert result.should_verify is False
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
+        assert result.should_verify is True
 
-    def test_only_assignment_rejected(self):
-        """Test finding with only variable assignment is rejected."""
+    def test_only_assignment_requires_verification(self):
+        """An assignment is not proof of whole-path safety."""
         gatekeeper = VerificationGatekeeper()
 
         finding = self.make_finding('message = "User: " + input')
 
         result = gatekeeper.should_verify(finding)
 
-        assert result.decision == AutoDecision.FALSE_POSITIVE
-        assert result.should_verify is False
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
+        assert result.should_verify is True
 
-    def test_no_execution_description_rejected(self):
-        """Test finding with "no actual" in description is rejected."""
+    def test_no_execution_description_requires_verification(self):
+        """Model-written absence claims are not exclusion evidence."""
         gatekeeper = VerificationGatekeeper()
 
         finding = Finding(
@@ -108,15 +131,15 @@ class TestFalsePositiveDetection:
 
         result = gatekeeper.should_verify(finding)
 
-        assert result.decision == AutoDecision.FALSE_POSITIVE
-        assert result.should_verify is False
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
+        assert result.should_verify is True
 
 
 class TestStrongEvidenceDetection:
     """Test strong evidence detection."""
 
-    def test_poc_in_metadata_confirmed(self):
-        """Test finding with PoC in metadata is confirmed."""
+    def test_poc_in_metadata_requires_verification(self):
+        """A PoC proposal is not a validated execution result."""
         gatekeeper = VerificationGatekeeper()
 
         finding = Finding(
@@ -140,11 +163,11 @@ class TestStrongEvidenceDetection:
 
         result = gatekeeper.should_verify(finding)
 
-        assert result.decision == AutoDecision.CONFIRMED
-        assert result.should_verify is False
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
+        assert result.should_verify is True
 
-    def test_poc_in_description_confirmed(self):
-        """Test finding with PoC mention in description is confirmed."""
+    def test_poc_in_description_requires_verification(self):
+        """Neither PoC prose nor structured proposals confirm a flow."""
         gatekeeper = VerificationGatekeeper()
 
         finding = Finding(
@@ -163,15 +186,14 @@ class TestStrongEvidenceDetection:
                 snippet='execute(f"SELECT * FROM users WHERE id = {user_id}")',
             ),
             source="agent",
-            # Structured PoC record (dict) counts as strong evidence; the
-            # free-text "Working PoC" in description alone is NOT trusted.
+            # Both the structured PoC proposal and free-text claim are unverified.
             metadata={"poc": {"payload": "OR 1=1", "result": "all rows"}},
         )
 
         result = gatekeeper.should_verify(finding)
 
-        assert result.decision == AutoDecision.CONFIRMED
-        assert result.should_verify is False
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
+        assert result.should_verify is True
 
     def test_high_confidence_without_poc_needs_verification(self):
         """Test high confidence without PoC needs verification."""
@@ -264,8 +286,8 @@ class TestLowSeverityHandling:
 class TestConfirmedExploitability:
     """Test confirmed exploitability auto-confirm."""
 
-    def test_confirmed_exploitability_auto_confirms(self):
-        """Test finding with confirmed exploitability is auto-confirmed."""
+    def test_confirmed_label_with_legacy_flag_requires_verification(self):
+        """A confirmed label and legacy backing flag are not proof."""
         gatekeeper = VerificationGatekeeper()
 
         finding = Finding(
@@ -285,18 +307,17 @@ class TestConfirmedExploitability:
                 snippet='execute(f"SELECT * FROM users WHERE id = {user_id}")',
             ),
             source="agent",
-            # Phase 18/P6: the "confirmed" label is trusted only when backed
-            # by a real source->sink dataflow (set by the evidence gate).
+            # A legacy backing boolean cannot replace the canonical record.
             metadata={"dataflow_backed": True},
         )
 
         result = gatekeeper.should_verify(finding)
 
-        assert result.decision == AutoDecision.CONFIRMED
-        assert result.should_verify is False
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
+        assert result.should_verify is True
 
-    def test_exploitable_auto_confirms(self):
-        """Test finding with exploitable status is auto-confirmed."""
+    def test_exploitable_label_with_legacy_flag_requires_verification(self):
+        """An exploitable label still needs actual qualified flow evidence."""
         gatekeeper = VerificationGatekeeper()
 
         finding = Finding(
@@ -316,14 +337,14 @@ class TestConfirmedExploitability:
                 snippet='os.system(cmd)',
             ),
             source="agent",
-            # Phase 18/P6: dataflow-backed EXPLOITABLE auto-confirms.
+            # Legacy persisted flags are explicitly not trusted.
             metadata={"dataflow_backed": True},
         )
 
         result = gatekeeper.should_verify(finding)
 
-        assert result.decision == AutoDecision.CONFIRMED
-        assert result.should_verify is False
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
+        assert result.should_verify is True
 
     def test_exploitable_without_dataflow_backing_requires_verification(self):
         """Phase 18/P6: an EXPLOITABLE label without dataflow backing (e.g. a
@@ -356,26 +377,56 @@ class TestConfirmedExploitability:
         assert result.should_verify is True
 
 
+class TestQualifiedEvidence:
+    @pytest.mark.parametrize("label,confidence", [(None, 0.95), ("confirmed", 0.9), ("exploitable", 0.85)])
+    def test_matching_validated_flow_auto_confirms(self, qualified_finding, label, confidence):
+        qualified_finding.exploitability = label
+        qualified_finding.confidence = confidence
+        result = VerificationGatekeeper().should_verify(qualified_finding)
+        assert result.decision == AutoDecision.CONFIRMED
+        assert result.should_verify is False
+
+    @pytest.mark.parametrize("mismatch", ["rule", "sink", "version", "integrity"])
+    def test_unqualified_flow_requires_verification(self, qualified_finding, mismatch):
+        if mismatch == "rule":
+            qualified_finding.rule_id = "py/sql-injection"
+        elif mismatch == "sink":
+            qualified_finding.location.line = 9
+        elif mismatch == "version":
+            qualified_finding.metadata["evidence_schema_version"] = 1
+        else:
+            qualified_finding.metadata["verified_evidence"][0]["evidence_id"] = "forged"
+        result = VerificationGatekeeper().should_verify(qualified_finding)
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
+        assert result.should_verify is True
+
+    def test_auto_decide_accepts_only_qualified_record(self, qualified_finding):
+        gatekeeper = VerificationGatekeeper()
+        assert gatekeeper.auto_decide(qualified_finding, "Strong evidence - auto-confirm") == "confirmed"
+        qualified_finding.metadata = {"dataflow_backed": True, "poc": {"result": "success"}}
+        assert gatekeeper.auto_decide(qualified_finding, "Strong evidence - auto-confirm") == "needs_review"
+
+
 class TestAutoDecision:
     """Test auto-decision logic."""
 
-    def test_auto_decide_confirmed(self):
-        """Test auto-decide returns 'confirmed' for strong evidence."""
+    def test_auto_decide_confirmation_reason_without_finding_is_review(self):
+        """Reason text cannot create evidence or authorize confirmation."""
         gatekeeper = VerificationGatekeeper()
 
         reason = "Strong evidence (PoC) with high confidence - auto-confirm"
         decision = gatekeeper.auto_decide(None, reason)
 
-        assert decision == "confirmed"
+        assert decision == "needs_review"
 
-    def test_auto_decide_false_positive(self):
-        """Test auto-decide returns 'false_positive' for FP patterns."""
+    def test_auto_decide_false_positive_reason_without_proof_is_review(self):
+        """False-positive wording is not exclusion proof."""
         gatekeeper = VerificationGatekeeper()
 
         reason = "Clear false positive pattern detected"
         decision = gatekeeper.auto_decide(None, reason)
 
-        assert decision == "false_positive"
+        assert decision == "needs_review"
 
     def test_auto_decide_needs_review(self):
         """Test auto-decide returns 'needs_review' for low priority."""
@@ -475,8 +526,8 @@ class TestConvenienceFunction:
 class TestIntegrationScenarios:
     """Integration tests for real-world scenarios."""
 
-    def test_clear_fp_skipped(self):
-        """Test clear false positive is skipped."""
+    def test_apparent_false_positive_remains_reviewable(self):
+        """A short snippet cannot establish safety."""
         gatekeeper = VerificationGatekeeper()
 
         finding = Finding(
@@ -499,11 +550,11 @@ class TestIntegrationScenarios:
 
         result = gatekeeper.should_verify(finding)
 
-        assert result.should_verify is False
-        assert result.decision == AutoDecision.FALSE_POSITIVE
+        assert result.should_verify is True
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
 
-    def test_poc_confirmed_skipped(self):
-        """Test finding with PoC is confirmed (no verification)."""
+    def test_poc_claim_is_not_confirmed(self):
+        """An unexecuted PoC claim must still be verified."""
         gatekeeper = VerificationGatekeeper()
 
         finding = Finding(
@@ -527,8 +578,8 @@ class TestIntegrationScenarios:
 
         result = gatekeeper.should_verify(finding)
 
-        assert result.should_verify is False
-        assert result.decision == AutoDecision.CONFIRMED
+        assert result.should_verify is True
+        assert result.decision == AutoDecision.REQUIRES_VERIFICATION
 
     def test_uncertain_needs_verification(self):
         """Test uncertain finding needs verification."""

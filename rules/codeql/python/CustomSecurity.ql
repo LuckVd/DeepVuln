@@ -1,7 +1,7 @@
 /**
- * @name SQL Injection via String Format
+ * @name SQL Injection via DB-API Call (custom)
  * @description Detects SQL injection vulnerabilities where user input is
- *              formatted into SQL queries using string formatting.
+ *              formatted into SQL queries executed via sqlite3/mysql cursors.
  * @kind path-problem
  * @problem.severity error
  * @security-severity 9.8
@@ -14,16 +14,13 @@
 import python
 import semmle.python.dataflow.new.DataFlow
 import semmle.python.dataflow.new.TaintTracking
+import semmle.python.dataflow.new.RemoteFlowSources
 import semmle.python.ApiGraphs
 
-class SqlInjectionConfig extends TaintTracking::Configuration {
-  SqlInjectionConfig() { this = "SqlInjectionConfig" }
+private module SqlInjectionConfig implements DataFlow::ConfigSig {
+  predicate isSource(DataFlow::Node source) { source instanceof RemoteFlowSource }
 
-  override predicate isSource(DataFlow::Node source) {
-    source instanceof RemoteFlowSource
-  }
-
-  override predicate isSink(DataFlow::Node sink) {
+  predicate isSink(DataFlow::Node sink) {
     exists(DataFlow::CallCfgNode call |
       call = API::moduleImport("sqlite3").getMember("cursor").getMember("execute").getACall() and
       sink = call.getArg(0)
@@ -36,7 +33,12 @@ class SqlInjectionConfig extends TaintTracking::Configuration {
   }
 }
 
-from SqlInjectionConfig config, DataFlow::PathNode source, DataFlow::PathNode sink
-where config.hasFlowPath(source, sink)
+/** Global taint tracking for sqlite3/mysql cursor.execute sinks. */
+module SqlInjectionFlow = TaintTracking::Global<SqlInjectionConfig>;
+
+import SqlInjectionFlow::PathGraph
+
+from SqlInjectionFlow::PathNode source, SqlInjectionFlow::PathNode sink
+where SqlInjectionFlow::flowPath(source, sink)
 select sink.getNode(), source, sink, "SQL injection from $@.",
   source.getNode(), "user input"

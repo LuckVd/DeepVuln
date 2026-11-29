@@ -31,6 +31,7 @@ from enum import Enum
 from typing import Any
 
 from src.core.logger.logger import get_logger
+from src.layers.l3_analysis.evidence_policy import has_confirming_evidence, has_exclusion_evidence
 
 
 class ReportStatus(str, Enum):
@@ -163,10 +164,12 @@ def map_to_report_status(finding: Any) -> ReportStatus:
     # Rule 1: Map final_status to report_status
     if final_status:
         if final_status == "exploitable":
-            return ReportStatus.EXPLOITABLE
+            return ReportStatus.EXPLOITABLE if has_confirming_evidence(finding) else ReportStatus.CONDITIONAL
         elif final_status == "conditional":
             return ReportStatus.CONDITIONAL
-        elif final_status in ["not_exploitable", "informational"]:
+        elif final_status == "not_exploitable":
+            return ReportStatus.INFORMATIONAL if has_exclusion_evidence(finding) else ReportStatus.CONDITIONAL
+        elif final_status == "informational":
             return ReportStatus.INFORMATIONAL
 
     # Default to CONDITIONAL if no status

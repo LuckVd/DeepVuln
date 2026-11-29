@@ -1,8 +1,7 @@
-"""
-Taint Tracker for backward taint analysis with sanitizer detection.
+"""Bounded call-graph reachability and regex review hints.
 
-This module provides functionality to trace taint flow from vulnerability sinks
-back to entry points, detecting sanitizers along the path to determine exploitability.
+Neither graph traversal nor source/sink regex co-occurrence verifies dataflow.
+Sanitizer detection supplies suspected candidates, never a proof of safety.
 """
 
 from collections import deque
@@ -15,6 +14,7 @@ from src.layers.l3_analysis.call_graph.models import (
     SanitizerDetectionMethod,
     SanitizerMatchEx,
     SanitizerType,
+    TaintPathRecord,
     TaintTraceResult,
     TaintTrackerConfig,
     TransformScore,
@@ -25,15 +25,15 @@ from src.layers.l3_analysis.call_graph.type_analyzer import TypeAnalyzer
 from src.layers.l3_analysis.codeql.sanitizer_detector import (
     SanitizerEffectiveness,
 )
+from src.layers.l3_analysis.models import CodeLocation
 
 
 class TaintTracker:
     """
-    Tracks taint flow from vulnerability sinks to entry points.
+    Collects heuristic paths from vulnerability sinks to modeled entry points.
 
-    Uses backward BFS to trace from a vulnerability point (sink) back to
-    entry points (sources), detecting sanitizers along the path to determine
-    if the vulnerability is exploitable.
+    Backward BFS explores bounded path states. Function-level call edges do not
+    establish argument flow, and suspected sanitizers do not establish safety.
 
     Integrates:
     - TransformAnalyzer: AST-based sanitizer detection
@@ -96,10 +96,8 @@ class TaintTracker:
         # Find sink node
         sink_node = self._find_sink_node(graph, sink_file, sink_function, sink_line)
         if not sink_node:
-            # The graph has no node for this function (CallGraphBuilder may
-            # have failed to parse it). Still try intra-function taint straight
-            # from source — source→sink within one function is exploitable
-            # regardless of the call graph.
+            # Missing graph coverage remains unknown. Regex co-occurrence may
+            # still provide a review hint; it cannot confirm a vulnerability.
             intra = self._trace_intra_function_raw(
                 sink_file, sink_function, source_code_map or {}, vuln_type, source_path
             )
@@ -110,23 +108,35 @@ class TaintTracker:
                 is_reachable=False,
                 is_sanitized=False,
                 confidence=0.0,
+                limitations=[
+                    "no_verified_dataflow", "no_verified_sanitization",
+                    "call_graph_may_be_incomplete",
+                    "graph_search_does_not_prove_vulnerability_absence", "missing_sink_node",
+                ],
             )
 
-        # 1. Intra-procedural: detect source→sink WITHIN the same function.
-        #    The call-graph BFS below is inter-procedural only and misses the
-        #    common case where source and sink share a function
-        #    (e.g. ``x = request.args.get(...); eval(x)``).
+        # Regex co-occurrence may hint at same-function source/sink usage.
+        # It ignores overwrites, statement ordering, and control flow.
         intra = self._trace_intra_function(sink_node, source_code_map or {}, vuln_type, source_path)
+        # A regex hint must not swallow independent call-graph paths.
+        result = self._backward_bfs(graph, sink_node, vuln_type, source_code_map or {})
         if intra is not None:
-            return intra
-
-        # 2. Inter-procedural: backward BFS over the call graph
-        return self._backward_bfs(
-            graph,
-            sink_node,
-            vuln_type,
-            source_code_map or {},
-        )
+            if not result.is_reachable:
+                result.source_id = intra.source_id
+                result.path = intra.path
+                result.path_length = intra.path_length
+                result.call_chain = intra.call_chain
+                result.sanitizers = intra.sanitizers
+                result.confidence = intra.confidence
+                result.distance_decay = intra.distance_decay
+                result.entry_point_type = intra.entry_point_type
+            result.is_reachable = True  # Legacy regex/reachability hint only.
+            result.path_records.extend(intra.path_records)
+            result.analysis_semantics = "heuristic_combined"
+            if result.coverage != "truncated":
+                result.coverage = "unknown"
+            result.limitations = sorted(set(result.limitations + intra.limitations))
+        return result
 
     def _find_sink_node(
         self,
@@ -149,8 +159,9 @@ class TaintTracker:
         ]
         if not candidates:
             return None
-        if sink_line and len(candidates) > 1:
-            candidates.sort(key=lambda n: abs((n.line or 0) - sink_line))
+        candidates.sort(key=lambda n: (
+            abs((n.line or 0) - sink_line) if sink_line else 0, n.file_path, n.line, n.id,
+        ))
         return candidates[0]
 
     def _path_match(self, node_path: str, target_path: str) -> bool:
@@ -169,11 +180,9 @@ class TaintTracker:
 
         return False
 
-    # --- Intra-procedural taint analysis (source→sink within one function) ---
-    # The inter-procedural BFS only traces cross-function edges; it misses the
-    # very common case where taint source and sink live in the SAME function.
-    # This pass parses the sink function's body and tracks single-level
-    # variable propagation: ``var = <source>; <sink>(... var ...)``.
+    # --- Intra-function regex hints (NOT dataflow analysis) ---
+    # Source/sink name co-occurrence and shared variable spelling can guide
+    # review, but do not establish statement ordering or value propagation.
 
     _PY_SOURCE_PATTERNS = [
         r"request\.args\.get", r"request\.args\[", r"request\.form\.get", r"request\.form\[",
@@ -265,11 +274,7 @@ class TaintTracker:
         return "\n".join(body)
 
     def _trace_intra_function(self, sink_node, source_code_map, vuln_type, source_path=None):
-        """Detect source→sink dataflow WITHIN the sink function.
-
-        Returns a TaintTraceResult (reachable) if a same-function source→sink
-        flow is found, otherwise None (caller falls back to inter-procedural BFS).
-        """
+        """Collect an unverified same-function regex co-occurrence hint."""
         source = self._get_node_source(sink_node, source_code_map, source_path)
         if not source:
             return None
@@ -279,25 +284,10 @@ class TaintTracker:
         reachable, evidence = self._find_intra_taint(func_body, vuln_type)
         if not reachable:
             return None
-        chain = evidence.get("chain") or [sink_node.id]
-        return TaintTraceResult(
-            sink_id=sink_node.id,
-            source_id=evidence.get("source"),
-            is_reachable=True,
-            is_sanitized=False,
-            path=[sink_node.id],
-            call_chain=chain,
-            confidence=0.7,
-            entry_point_type=sink_node.entry_point_type,
-        )
+        return self._regex_trace_result(sink_node.id, evidence, sink_node.entry_point_type)
 
     def _trace_intra_function_raw(self, sink_file, sink_function, source_code_map, vuln_type, source_path=None):
-        """Intra-function taint WITHOUT a graph node (reads source directly).
-
-        Fallback used when CallGraphBuilder failed to produce a node for the
-        sink function — source→sink within one function is exploitable
-        independent of the call graph.
-        """
+        """Collect a regex review hint when graph coverage is missing."""
         source = source_code_map.get(sink_file) if source_code_map else None
         if not source:
             candidates = [sink_file]
@@ -319,15 +309,29 @@ class TaintTracker:
         reachable, evidence = self._find_intra_taint(func_body, vuln_type)
         if not reachable:
             return None
-        return TaintTraceResult(
-            sink_id=f"{sink_file}:{sink_function}",
-            source_id=evidence.get("source"),
-            is_reachable=True,
-            is_sanitized=False,
-            path=[f"{sink_file}:{sink_function}"],
-            call_chain=evidence.get("chain", []),
-            confidence=0.7,
+        result = self._regex_trace_result(f"{sink_file}:{sink_function}", evidence)
+        result.limitations.append("missing_sink_node")
+        return result
+
+    def _regex_trace_result(self, sink_id, evidence, entry_point_type=None):
+        """Preserve regex co-occurrence as a review hint, not a flow witness."""
+        chain = evidence.get("chain") or [sink_id]
+        result = TaintTraceResult(
+            sink_id=sink_id, source_id=evidence.get("source"),
+            is_reachable=True, path=[sink_id], call_chain=chain,
+            confidence=0.7, entry_point_type=entry_point_type,
+            analysis_semantics="heuristic_regex", coverage="unknown",
+            path_records=[TaintPathRecord(
+                path=[sink_id], termination="regex_hint", source_id=evidence.get("source"),
+                entry_point_type=entry_point_type, call_chain=chain,
+            )],
         )
+        result.limitations.extend([
+            "regex_cooccurrence_is_not_dataflow",
+            "regex_ignores_overwrites_and_statement_order",
+            "heuristic_function_extraction",
+        ])
+        return result
 
     def _get_node_source(self, node, source_code_map, source_path=None):
         """Get source code for a node's file.
@@ -379,19 +383,15 @@ class TaintTracker:
         return "\n".join(body)
 
     def _find_intra_taint(self, func_body, vuln_type):
-        """Find source→sink taint within a function body.
+        """Find lexical source/sink co-occurrence, not verified dataflow.
 
-        Tracks single-level variable propagation (``var = <source>``) and also
-        catches the direct case (``sink(<source>)`` on one line). Returns
-        (reachable, evidence).
+        Shared variable names ignore overwrites and statement ordering. The
+        boolean is a legacy review hint only; a miss is not proof of absence.
         """
         import re
 
-        # Intra-procedural taint is Python-only: the source/sink patterns below
-        # are Python syntax. Running them on JS/Java/Go would false-positive on
-        # coincidental matches (e.g. `.execute(` exists in many languages).
-        # Intra-procedural taint runs per-language patterns. Unsupported
-        # languages/vuln_types get empty patterns → safe no-op (no false positive).
+        # Unsupported languages/vulnerability types produce no regex hint.
+        # Missing patterns or oversized functions leave coverage unknown.
         if len(func_body.splitlines()) > 500:
             return False, {}
         vuln_type = self._VULN_TYPE_ALIASES.get(vuln_type, vuln_type)
@@ -452,104 +452,99 @@ class TaintTracker:
         Returns:
             TaintTraceResult with trace information
         """
-        result = TaintTraceResult(
-            sink_id=sink_node.id,
-            confidence=0.0,
-        )
+        result = TaintTraceResult(sink_id=sink_node.id)
+        budget = max(0, min(self.config.max_nodes_visited, self.config.max_path_states))
+        depth_limit = max(0, self.config.max_path_length)
+        # Count admitted path states, not nodes: shared callers must be revisited
+        # for distinct paths. Admission bounds queue growth as well as CPU work.
+        queue: deque[tuple[list[str], list[SanitizerMatchEx]]] = deque()
+        admitted = 0
+        truncated = False
+        uncertain = False
+        sanitizer_cache: dict[str, list[SanitizerMatchEx]] = {}
 
-        # BFS queue: (node_id, path, visited_sanitizers)
-        queue: deque[tuple[str, list[str], list[SanitizerMatchEx]]] = deque([
-            (sink_node.id, [sink_node.id], [])
-        ])
-        visited: set[str] = set()
-        all_sanitizers: list[SanitizerMatchEx] = []
+        def record(path, sanitizers, termination, node=None):
+            result.path_records.append(TaintPathRecord(
+                path=path.copy(), sanitizers=sanitizers.copy(), termination=termination,
+                source_id=node.id if termination == "entry_point" else None,
+                entry_point_type=node.entry_point_type if node else None,
+                call_chain=self._build_call_chain(graph, path),
+            ))
 
-        # Track best path to an entry point
-        best_entry_path: list[str] | None = None
-        best_entry_type: str | None = None
+        if budget:
+            queue.append(([sink_node.id], []))
+            admitted = 1
+        else:
+            truncated = True
+            result.limitations.append("path_state_limit")
 
         while queue:
-            current_id, path, path_sanitizers = queue.popleft()
-
-            if current_id in visited:
+            path, inherited = queue.popleft()
+            result.states_explored += 1
+            current_id = path[-1]
+            # A cycle is local to this path, never a global visited-node prune.
+            if current_id in path[:-1]:
+                record(path, inherited, "cycle")
+                uncertain = True
+                result.limitations.append("cycle_detected")
                 continue
-            visited.add(current_id)
-
-            current_node = graph.nodes.get(current_id)
-            if not current_node:
+            node = graph.nodes.get(current_id)
+            if node is None:
+                record(path, inherited, "missing_node")
+                uncertain = True
+                result.limitations.append("missing_graph_node")
                 continue
-
-            # Check if this node is an entry point
-            if current_node.is_entry_point:
-                best_entry_path = path
-                best_entry_type = current_node.entry_point_type
-                result.source_id = current_id
-                result.is_reachable = True
-                break
-
-            # Check depth limit
-            if len(path) > self.config.max_path_length:
-                continue
-
-            # Check for sanitizers at this node
-            node_sanitizers = self._check_node_for_sanitizer(
-                current_node, source_code_map, vuln_type
-            )
-
-            if node_sanitizers:
-                path_sanitizers.extend(node_sanitizers)
-                all_sanitizers.extend(node_sanitizers)
-
-            # Add callers to queue (reverse traversal)
-            callers = graph.get_callers(current_id)
+            if current_id not in sanitizer_cache:
+                sanitizer_cache[current_id] = self._check_node_for_sanitizer(
+                    node, source_code_map, vuln_type
+                )
+            local = inherited + sanitizer_cache[current_id]
+            if node.is_entry_point:
+                record(path, local, "entry_point", node)
+                continue  # Keep exploring other paths, including the same entry.
+            callers = sorted(set(graph.get_callers(current_id)))
             if not callers:
-                # No callers found - check if this is actually an entry point
-                current_node = graph.nodes.get(current_id)
-                if current_node and current_node.is_entry_point:
-                    # Found an actual entry point
-                    result.source_id = current_id
-                    result.is_reachable = True
-                    best_entry_path = path
-                    best_entry_type = current_node.entry_point_type
-                    break
-                # Otherwise, continue - this is a dead end (not an entry point)
-
+                record(path, local, "dead_end", node)
+                continue
+            if len(path) - 1 >= depth_limit:
+                record(path, local, "depth_limit", node)
+                truncated = True
+                result.limitations.append("depth_limit")
+                continue
             for caller_id in callers:
-                if caller_id not in visited:
-                    queue.append((
-                        caller_id,
-                        path + [caller_id],
-                        path_sanitizers.copy(),
-                    ))
+                if admitted >= budget:
+                    # One terminal record represents this unexplored frontier,
+                    # not an assertion that any omitted caller is unreachable.
+                    record(path, local, "path_state_limit", node)
+                    truncated = True
+                    result.limitations.append("path_state_limit")
+                    break
+                queue.append((path + [caller_id], local.copy()))
+                admitted += 1
 
-            # Check visitation limit
-            if len(visited) > self.config.max_nodes_visited:
-                self.logger.warning(f"Reached max nodes visited ({self.config.max_nodes_visited})")
-                break
-
-        # Populate result
-        result.path = best_entry_path or path
-        result.path_length = len(result.path) - 1
-        result.entry_point_type = best_entry_type
-        result.sanitizers = all_sanitizers
-
-        # Build human-readable call chain
-        result.call_chain = self._build_call_chain(graph, result.path)
-
-        # Determine if sanitized
-        result.is_sanitized = self._is_sanitized(all_sanitizers)
-
-        # Find effective sanitizer (the one that blocks the path)
-        if result.is_sanitized:
-            result.effective_sanitizer = self._find_effective_sanitizer(all_sanitizers)
-
-        # Calculate confidence
-        result.confidence = self._calculate_confidence(result)
-
-        # Apply distance decay
+        result.path_records.sort(key=lambda p: (len(p.path), tuple(p.path), p.termination))
+        reachable = [p for p in result.path_records if p.is_reachable]
+        result.is_reachable = bool(reachable)
+        # Legacy display fields belong to ONE representative path only.
+        representative = (reachable or result.path_records or [None])[0]
+        if representative:
+            result.path = representative.path.copy()
+            result.source_id = representative.source_id
+            result.entry_point_type = representative.entry_point_type
+            result.sanitizers = representative.sanitizers.copy()
+            result.call_chain = representative.call_chain.copy()
+        else:
+            result.path = [sink_node.id]
+            result.call_chain = [sink_node.name]
+        result.path_length = max(0, len(result.path) - 1)
+        result.coverage = ("truncated" if truncated else
+                           "unknown" if uncertain else "modeled_graph_complete")
+        result.limitations = sorted(set(result.limitations))
+        # Candidate sanitizer presence never establishes context-specific safety.
+        result.is_sanitized = False
+        result.effective_sanitizer = None
         result.distance_decay = self.config.distance_decay_factor ** result.path_length
-        result.confidence *= result.distance_decay
-
+        result.confidence = self._calculate_confidence(result) * result.distance_decay
         return result
 
     def _check_node_for_sanitizer(
@@ -604,13 +599,14 @@ class TaintTracker:
     ) -> SanitizerMatchEx:
         """Create a SanitizerMatchEx from TransformScore."""
         return SanitizerMatchEx(
+            name=node.name,
+            category="suspected_escape",
             function_name=node.name,
             function_id=node.id,
-            location=f"{node.file_path}:{node.line}",
+            location=CodeLocation(file=node.file_path, line=node.line),
             sanitizer_type=SanitizerType.ESCAPE,
-            effectiveness=SanitizerEffectiveness.PARTIAL
-            if transform_score.confidence < self.config.full_sanitizer_threshold
-            else SanitizerEffectiveness.FULL,
+            notes="Heuristic candidate; dataflow and context-specific effectiveness unverified.",
+            effectiveness=SanitizerEffectiveness.UNKNOWN,
             detection_method=method,
             transform_score=transform_score,
             combined_confidence=transform_score.confidence,
@@ -624,13 +620,14 @@ class TaintTracker:
     ) -> SanitizerMatchEx:
         """Create a SanitizerMatchEx from TypeBasedScore."""
         return SanitizerMatchEx(
+            name=node.name,
+            category="suspected_escape",
             function_name=node.name,
             function_id=node.id,
-            location=f"{node.file_path}:{node.line}",
+            location=CodeLocation(file=node.file_path, line=node.line),
             sanitizer_type=SanitizerType.ESCAPE,
-            effectiveness=SanitizerEffectiveness.PARTIAL
-            if type_score.confidence < self.config.full_sanitizer_threshold
-            else SanitizerEffectiveness.FULL,
+            notes="Heuristic candidate; dataflow and context-specific effectiveness unverified.",
+            effectiveness=SanitizerEffectiveness.UNKNOWN,
             detection_method=method,
             type_score=type_score,
             combined_confidence=type_score.confidence,
@@ -641,11 +638,14 @@ class TaintTracker:
     ) -> SanitizerMatchEx:
         """Create a SanitizerMatchEx for semantic detection."""
         return SanitizerMatchEx(
+            name=node.name,
+            category="suspected_escape",
             function_name=node.name,
             function_id=node.id,
-            location=f"{node.file_path}:{node.line}",
+            location=CodeLocation(file=node.file_path, line=node.line),
             sanitizer_type=SanitizerType.ESCAPE,
-            effectiveness=SanitizerEffectiveness.FULL,
+            notes="Heuristic candidate; dataflow and context-specific effectiveness unverified.",
+            effectiveness=SanitizerEffectiveness.UNKNOWN,
             detection_method=SanitizerDetectionMethod.SEMANTIC,
             combined_confidence=0.9,  # High confidence for known functions
         )
@@ -682,29 +682,14 @@ class TaintTracker:
         return False
 
     def _is_sanitized(self, sanitizers: list[SanitizerMatchEx]) -> bool:
-        """
-        Determine if the path is sanitized.
-
-        A path is considered sanitized if there's at least one sanitizer
-        with confidence above the threshold.
-        """
-        for sanitizer in sanitizers:
-            if sanitizer.combined_confidence >= self.config.sanitizer_confidence_threshold:
-                return True
+        """Compatibility helper: heuristic candidates cannot verify sanitization."""
         return False
 
     def _find_effective_sanitizer(
         self, sanitizers: list[SanitizerMatchEx]
     ) -> SanitizerMatchEx | None:
-        """
-        Find the most effective sanitizer on the path.
-
-        Returns the sanitizer with the highest confidence.
-        """
-        if not sanitizers:
-            return None
-
-        return max(sanitizers, key=lambda s: s.combined_confidence)
+        """Compatibility helper: no candidate is a verified effective barrier."""
+        return None
 
     def _calculate_confidence(self, result: TaintTraceResult) -> float:
         """
@@ -788,7 +773,10 @@ class TaintTracker:
         source_code_map: dict[str, str] | None = None,
     ) -> list[TaintTraceResult]:
         """
-        Get only exploitable sinks (reachable and not sanitized).
+        Legacy confirmation filter (empty for this heuristic-only tracker).
+
+        Use trace_multiple_sinks for review hints. An empty list here does not
+        establish that the sinks are safe.
 
         Args:
             graph: The call graph

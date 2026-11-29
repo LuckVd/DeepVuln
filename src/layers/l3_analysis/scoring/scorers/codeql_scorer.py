@@ -7,6 +7,7 @@ Evaluates exploitability based on CodeQL's taint dataflow analysis.
 from dataclasses import dataclass
 
 from src.core.logger.logger import get_logger
+from src.layers.l3_analysis.evidence_policy import is_validated_flow_evidence
 from src.layers.l3_analysis.models import Finding
 from src.layers.l3_analysis.scoring.models import DimensionScore, ScoringDimension
 
@@ -27,11 +28,10 @@ class CodeQLScorer:
         """
         Score based on CodeQL dataflow evidence.
 
-        Scoring logic:
-        - Full dataflow with source/sink → 0.8-1.0
-        - Partial dataflow (source only) → 0.5-0.7
-        - No dataflow → 0.0-0.2
-        - Sanitizer in path → 0.0-0.3
+        Scores are prioritization hints, including legacy source/sink and
+        sanitizer flags. Only the complete canonical adapter record can pass
+        the orchestrator's mandatory confirmation gate; low scores never
+        establish safety.
         """
         if not codeql_dataflow:
             return DimensionScore(
@@ -42,18 +42,14 @@ class CodeQLScorer:
                 evidence={"reason": "No CodeQL dataflow available"},
             )
 
-        # Check for full dataflow
-        has_source = codeql_dataflow.get("has_source", False)
-        has_sink = codeql_dataflow.get("has_sink", False)
+        # Keep the complete normalized adapter record: booleans alone cannot
+        # establish flow provenance, rule semantics, or snapshot integrity.
+        evidence = dict(codeql_dataflow)
+        validated_flow = is_validated_flow_evidence(codeql_dataflow)
+        has_source = validated_flow or codeql_dataflow.get("has_source", False)
+        has_sink = validated_flow or codeql_dataflow.get("has_sink", False)
         has_sanitizer = codeql_dataflow.get("has_sanitizer", False)
         path_length = codeql_dataflow.get("path_length", 0)
-
-        evidence = {
-            "has_source": has_source,
-            "has_sink": has_sink,
-            "has_sanitizer": has_sanitizer,
-            "path_length": path_length,
-        }
 
         # Calculate score
         if has_sanitizer:
@@ -82,9 +78,6 @@ class CodeQLScorer:
             # No meaningful dataflow
             score = 0.2
             confidence = 0.3
-
-        evidence["score"] = score
-        evidence["confidence"] = confidence
 
         logger.debug(
             f"CodeQL scoring: source={has_source}, sink={has_sink}, "

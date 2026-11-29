@@ -287,6 +287,8 @@ class SanitizerMatchEx(SanitizerMatch):
     transform_score: TransformScore | None = None
     type_score: TypeBasedScore | None = None
     combined_confidence: float = 0.0
+    function_id: str = ""
+    sanitizer_type: SanitizerType = SanitizerType.ESCAPE
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -296,43 +298,92 @@ class SanitizerMatchEx(SanitizerMatch):
             "transform_score": self.transform_score.to_dict() if self.transform_score else None,
             "type_score": self.type_score.to_dict() if self.type_score else None,
             "combined_confidence": self.combined_confidence,
+            "function_id": self.function_id,
+            "sanitizer_type": self.sanitizer_type.value,
         })
         return base
 
 
 @dataclass
-class TaintTraceResult:
-    """
-    Result of backward taint tracking from sink to source.
+class TaintPathRecord:
+    """One sink-to-caller path and its local, unverified sanitizer hints."""
 
-    Represents the complete trace analysis including sanitizer detection
-    along the path.
+    path: list[str] = field(default_factory=list)
+    sanitizers: list[SanitizerMatchEx] = field(default_factory=list)
+    termination: str = "unknown"
+    source_id: str | None = None
+    entry_point_type: str | None = None
+    call_chain: list[str] = field(default_factory=list)
+
+    @property
+    def is_reachable(self) -> bool:
+        """Modeled entry-point reachability, not verified dataflow."""
+        return self.termination == "entry_point"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "path_length": max(0, len(self.path) - 1),
+            "sanitizers": [s.to_dict() for s in self.sanitizers],
+            "termination": self.termination,
+            "source_id": self.source_id,
+            "entry_point_type": self.entry_point_type,
+            "call_chain": self.call_chain,
+            "is_reachable": self.is_reachable,
+            "dataflow_status": "unknown",
+            "sanitization_status": "unknown",
+        }
+
+
+@dataclass
+class TaintTraceResult:
+    """Heuristic review evidence, never an exploitability or safety proof.
+
+    Legacy display fields describe a deterministic representative path.
+    Sanitizers are suspected candidates on that path, not verified barriers.
     """
 
     # Source and sink identification
     source_id: str | None = None  # Entry point ID (if found)
     sink_id: str = ""  # Vulnerability point ID
 
-    # Reachability status
-    is_reachable: bool = False  # Is there a path from source to sink?
-    is_sanitized: bool = False  # Is there an effective sanitizer on the path?
+    # Legacy display hints; neither boolean is a security verdict.
+    is_reachable: bool = False  # Modeled call path or regex co-occurrence found
+    is_sanitized: bool = False  # Tracker leaves false: sanitization is unverified
 
     # Path information
     path: list[str] = field(default_factory=list)  # Node IDs in the path
     path_length: int = 0  # Number of edges
 
-    # Sanitizer information
-    sanitizers: list[SanitizerMatchEx] = field(default_factory=list)  # Sanitizers found
-    effective_sanitizer: SanitizerMatchEx | None = None  # The sanitizer that blocks the path
+    # Suspected candidates on the representative path only (not branch unions).
+    sanitizers: list[SanitizerMatchEx] = field(default_factory=list)
+    effective_sanitizer: SanitizerMatchEx | None = None  # Always None from this tracker
 
-    # Confidence scoring
-    confidence: float = 0.0  # Overall confidence in the result (0-1)
+    # Heuristic ranking confidence, not probability of exploitation or safety.
+    confidence: float = 0.0
     distance_decay: float = 1.0  # Decay factor based on path length
 
     # Additional info
     entry_point_type: str | None = None  # Type of entry point (HTTP, RPC, etc.)
     call_chain: list[str] = field(default_factory=list)  # Human-readable call chain
     trace_direction: str = "backward"  # Direction of tracing
+
+    # Metadata describes evidence semantics, not a caller-settable trust grant.
+    evidence_schema_version: int = 2
+    analysis_semantics: str = "heuristic_call_graph"
+    dataflow_status: str = "unknown"
+    sanitization_status: str = "unknown"
+    # modeled_graph_complete means only the modeled paths were exhausted.
+    # Even then, neither dataflow nor absence of vulnerability is established.
+    coverage: str = "unknown"
+    limitations: list[str] = field(default_factory=lambda: [
+        "no_verified_dataflow",
+        "no_verified_sanitization",
+        "call_graph_may_be_incomplete",
+        "graph_search_does_not_prove_vulnerability_absence",
+    ])
+    path_records: list[TaintPathRecord] = field(default_factory=list)
+    states_explored: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -351,12 +402,24 @@ class TaintTraceResult:
             "entry_point_type": self.entry_point_type,
             "call_chain": self.call_chain,
             "trace_direction": self.trace_direction,
+            "evidence_schema_version": self.evidence_schema_version,
+            "analysis_semantics": self.analysis_semantics,
+            "dataflow_status": self.dataflow_status,
+            "sanitization_status": self.sanitization_status,
+            "coverage": self.coverage,
+            "limitations": self.limitations,
+            "path_records": [p.to_dict() for p in self.path_records],
+            "states_explored": self.states_explored,
         }
 
     @property
     def is_exploitable(self) -> bool:
-        """Check if the vulnerability is exploitable (reachable and not sanitized)."""
-        return self.is_reachable and not self.is_sanitized
+        """Compatibility field: this heuristic result cannot confirm exploitation.
+
+        False means unconfirmed, NOT safe. This also fails closed for legacy
+        objects; neither high confidence nor a self-declared flag grants proof.
+        """
+        return False
 
 
 @dataclass
@@ -364,13 +427,14 @@ class TaintTrackerConfig:
     """Configuration for taint tracking."""
 
     # Path limits
-    max_path_length: int = 15  # Maximum path length to trace
-    max_nodes_visited: int = 1000  # Maximum nodes to visit in BFS
+    max_path_length: int = 15  # Maximum number of call edges in a path
+    max_nodes_visited: int = 1000  # Legacy cap, now counts path states (not unique nodes)
 
-    # Confidence thresholds
-    min_confidence: float = 0.3  # Minimum confidence threshold
-    sanitizer_confidence_threshold: float = 0.6  # Threshold to consider sanitizer effective
-    full_sanitizer_threshold: float = 0.8  # Threshold for FULL effectiveness
+    # Legacy ranking thresholds retained for constructor compatibility only.
+    # No threshold upgrades a heuristic candidate to verified sanitization.
+    min_confidence: float = 0.3
+    sanitizer_confidence_threshold: float = 0.6
+    full_sanitizer_threshold: float = 0.8
 
     # Decay factors
     distance_decay_factor: float = 0.9  # Decay per hop in path
@@ -379,6 +443,9 @@ class TaintTrackerConfig:
     transform_weight: float = 0.5  # Weight for transform analysis
     type_weight: float = 0.3  # Weight for type-based detection
     semantic_weight: float = 0.2  # Weight for semantic (known library) detection
+
+    # Appended to preserve positional compatibility of existing configuration.
+    max_path_states: int = 1000  # Strict cap on admitted BFS path states/queue growth
 
 
 # Dangerous character patterns by vulnerability type

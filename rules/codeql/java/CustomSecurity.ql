@@ -1,5 +1,5 @@
 /**
- * @name SQL Injection via String Concatenation
+ * @name SQL Injection via String Concatenation (custom)
  * @description Detects SQL injection vulnerabilities where user input is
  *              concatenated into SQL queries without proper sanitization.
  * @kind path-problem
@@ -13,13 +13,12 @@
  */
 
 import java
-import semmle.code.java.dataflow.FlowSources
 import semmle.code.java.security.SqlInjectionQuery
+import QueryInjectionFlow::PathGraph
 
-from SqlInjectionConfig config, DataFlow::PathNode source, DataFlow::PathNode sink
+from QueryInjectionFlow::PathNode source, QueryInjectionFlow::PathNode sink
 where
-  config.hasFlowPath(source, sink) and
+  QueryInjectionFlow::flowPath(source, sink)
   // Additional custom filtering can be added here
-  not source.getNode().getType().hasName("SafeString")
 select sink.getNode(), source, sink, "SQL injection vulnerability from $@.",
   source.getNode(), "user input"

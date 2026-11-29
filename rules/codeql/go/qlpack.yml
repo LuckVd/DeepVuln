@@ -1,0 +1,5 @@
+name: deepvuln/go-custom
+version: 0.0.1
+description: DeepVuln custom Go security queries (compiled against codeql/go-all)
+dependencies:
+  codeql/go-all: ^8.1.0

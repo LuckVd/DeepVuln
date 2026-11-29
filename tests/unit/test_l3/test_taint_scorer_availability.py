@@ -49,7 +49,7 @@ class TestTaintScorerAvailability:
         assert s.available is True
         assert s.score == 0.0
 
-    def test_reachable_scores_high(self):
+    def test_reachable_scores_as_heuristic(self):
         reachable = TaintTraceResult(
             sink_id="n1",
             source_id="src",
@@ -61,9 +61,10 @@ class TestTaintScorerAvailability:
         )
         s = TaintTrackingScorer().score(reachable)
         assert s.available is True
-        assert s.score > 0.9
+        assert s.score == 0.6
+        assert s.evidence["is_exploitable"] is False
 
-    def test_sanitized_scores_low(self):
+    def test_suspected_sanitizer_does_not_exonerate(self):
         sanitized = TaintTraceResult(
             sink_id="n1",
             source_id="src",
@@ -75,4 +76,5 @@ class TestTaintScorerAvailability:
         )
         s = TaintTrackingScorer().score(sanitized)
         assert s.available is True
-        assert s.score < 0.3
+        assert s.score == 0.6
+        assert s.evidence["is_sanitized"] is False

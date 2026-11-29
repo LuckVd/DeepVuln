@@ -98,12 +98,10 @@ class MultiDimScore:
     # Derived exploitability status
     exploitability_status: ExploitabilityStatus = ExploitabilityStatus.NEEDS_REVIEW
 
-    # Evidence-tier counts (Phase 18/P6): dataflow-confirming vs
-    # reachability-supporting dimensions, produced by MultiDimScorer's
-    # evidence gate. confirming>=1 means the EXPLOITABLE verdict is backed by
-    # a real source->sink dataflow (CodeQL full dataflow or taint
-    # is_exploitable), not merely reachability. Consumed by the gatekeeper's
-    # dataflow_backed check.
+    # Evidence-tier counts from the mandatory canonical evidence gate.
+    # Confirming means a validated source->sink adapter record, never a taint
+    # tracker flag or source/sink booleans. Correlated call-graph reachability
+    # and taint hints contribute at most one supporting evidence family.
     confirming_evidence_count: int = 0
     supporting_evidence_count: int = 0
 
@@ -148,18 +146,13 @@ class MultiDimConfig:
     min_confidence: float = 0.2  # Minimum confidence to trust a score (lowered for partial data)
     require_min_dimensions: int = 1  # Minimum dimensions required (lowered for better coverage)
 
-    # Scoring thresholds
-    exploitable_threshold: float = 0.6  # Score above this = exploitable (lowered for better coverage)
-    not_exploitable_threshold: float = 0.3  # Score below this = not exploitable
+    # Prioritization thresholds; neither threshold constitutes evidence.
+    exploitable_threshold: float = 0.6  # Also requires a validated flow
+    not_exploitable_threshold: float = 0.3  # Legacy readable; never proves safety
 
-    # Evidence gate (precision-first, Phase 18/P6): EXPLOITABLE requires at
-    # least one *confirming* dataflow dimension — CodeQL full dataflow
-    # (source+sink) or taint is_exploitable. Findings with only *supporting*
-    # evidence (taint reachable-but-not-exploitable, or reachability only)
-    # are downgraded to CONDITIONAL. The attack_surface dimension is a label,
-    # not evidence, so it never confirms on its own. Set
-    # ``require_confirming_for_exploitable=False`` to restore the legacy
-    # "any available hard dimension" behaviour.
+    # Deprecated compatibility setting: accepted and serialized for old
+    # configs, but False can no longer disable the mandatory evidence gate.
+    # Only canonical validated source->sink records can confirm exploitation.
     require_confirming_for_exploitable: bool = True
 
     def to_dict(self) -> dict[str, Any]:

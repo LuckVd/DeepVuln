@@ -6,7 +6,7 @@ Tests CodeQL, Taint Tracking, Reachability, and Attack Surface scorers.
 
 import pytest
 
-from src.layers.l3_analysis.call_graph.models import TaintTraceResult
+from src.layers.l3_analysis.call_graph.models import SanitizerMatchEx, TaintTraceResult
 from src.layers.l3_analysis.models import CodeLocation, Finding, SeverityLevel
 from src.layers.l3_analysis.scoring.scorers.attack_surface_scorer import AttackSurfaceScorer
 from src.layers.l3_analysis.scoring.scorers.codeql_scorer import CodeQLScorer
@@ -47,22 +47,41 @@ def sample_finding():
 class TestCodeQLScorer:
     """Tests for CodeQLScorer."""
 
-    def test_score_full_dataflow(self, sample_finding):
-        """Test scoring with full dataflow (source + sink)."""
+    def test_score_full_dataflow(self, sample_finding, validated_flow):
+        """Test prioritizing a canonical source-to-sink flow."""
         scorer = CodeQLScorer()
-
-        codeql_dataflow = {
-            "has_source": True,
-            "has_sink": True,
-            "has_sanitizer": False,
-            "path_length": 3,
-        }
-
-        score = scorer.score(sample_finding, codeql_dataflow)
+        score = scorer.score(sample_finding, validated_flow)
 
         assert score.available is True
         assert score.score >= 0.7  # Full dataflow = high score (with path length factor)
         assert score.confidence > 0.5
+
+    def test_preserves_full_adapter_record(self, sample_finding):
+        record = {
+            "has_source": True, "has_sink": True,
+            "evidence_schema_version": 2,
+            "verification_status": "validated",
+            "semantic_kind": "taint_flow",
+            "evidence_id": "flow-123", "snapshot_id": "snapshot-456",
+            "source": {"file": "app.py", "line": 1},
+            "sink": {"file": "app.py", "line": 10},
+            "path": [{"file": "app.py", "line": 1},
+                     {"file": "app.py", "line": 10}],
+            "rule_id": "py/code-injection",
+        }
+        score = CodeQLScorer().score(sample_finding, record)
+        for key, value in record.items():
+            assert score.evidence[key] == value
+        assert "score" not in record  # do not mutate the adapter record
+
+    def test_canonical_record_survives_scoring_gate(self, sample_finding, validated_flow):
+        from src.layers.l3_analysis.evidence_policy import is_validated_flow_evidence
+        from src.layers.l3_analysis.scoring.multi_dim_scorer import MultiDimScorer
+
+        score = CodeQLScorer().score(sample_finding, validated_flow)
+        assert score.evidence == validated_flow
+        assert is_validated_flow_evidence(score.evidence)
+        assert MultiDimScorer()._classify_evidence([score]) == (1, 0)
 
     def test_score_with_sanitizer(self, sample_finding):
         """Test scoring with sanitizer in path."""
@@ -79,7 +98,25 @@ class TestCodeQLScorer:
         score = scorer.score(sample_finding, codeql_dataflow)
 
         assert score.available is True
-        assert score.score == 0.0  # Full sanitizer = not exploitable
+        assert score.score == 0.0  # Priority only, not a safety verdict
+
+        from src.layers.l3_analysis.rounds.round_four import ExploitabilityStatus
+        from src.layers.l3_analysis.scoring.multi_dim_scorer import MultiDimScorer
+
+        combined = MultiDimScorer().score_candidate(sample_finding, codeql_dataflow)
+        assert combined.final_score == 0.0
+        assert combined.exploitability_status == ExploitabilityStatus.NEEDS_REVIEW
+
+    def test_legacy_booleans_are_not_confirmation_end_to_end(self, sample_finding):
+        from src.layers.l3_analysis.rounds.round_four import ExploitabilityStatus
+        from src.layers.l3_analysis.scoring.multi_dim_scorer import MultiDimScorer
+
+        combined = MultiDimScorer().score_candidate(sample_finding, {
+            "has_source": True, "has_sink": True, "path_length": 1,
+        })
+        assert combined.final_score >= 0.6
+        assert combined.confirming_evidence_count == 0
+        assert combined.exploitability_status == ExploitabilityStatus.CONDITIONAL
 
     def test_score_no_dataflow(self, sample_finding):
         """Test scoring without CodeQL data."""
@@ -99,8 +136,8 @@ class TestCodeQLScorer:
 class TestTaintTrackingScorer:
     """Tests for TaintTrackingScorer."""
 
-    def test_score_exploitable(self):
-        """Test scoring exploitable vulnerability."""
+    def test_reachable_is_heuristic_not_exploitable(self):
+        """Reachability prioritizes review without proving exploitability."""
         scorer = TaintTrackingScorer()
 
         taint_result = TaintTraceResult(
@@ -114,8 +151,10 @@ class TestTaintTrackingScorer:
         score = scorer.score(taint_result)
 
         assert score.available is True
-        assert score.score >= 0.9  # Exploitable with short path = high score
-        assert score.confidence > 0.8
+        assert score.score == 0.6
+        assert score.evidence["is_exploitable"] is False
+        assert score.evidence["is_sanitized"] is False
+        assert score.evidence["semantic_kind"] == "heuristic_reachability"
 
     def test_score_sanitized(self):
         """Test scoring sanitized vulnerability."""
@@ -132,7 +171,23 @@ class TestTaintTrackingScorer:
         score = scorer.score(taint_result)
 
         assert score.available is True
-        assert score.score <= 0.2  # Sanitized = low score
+        assert score.score == 0.6  # Sanitizer claims are only hints
+        assert score.evidence["is_sanitized"] is False
+
+    def test_suspected_sanitizer_details_are_preserved(self):
+        hint = SanitizerMatchEx(
+            name="escape", category="html_encode",
+            location=CodeLocation(file="app.py", line=3),
+        )
+        trace = TaintTraceResult(
+            sink_id="sink", is_reachable=True, is_sanitized=True,
+            sanitizers=[hint], confidence=0.9,
+        )
+        score = TaintTrackingScorer().score(trace)
+        assert score.evidence["sanitizers"] == [hint.to_dict()]
+        assert score.evidence["is_sanitized"] is False
+        assert score.evidence["is_exploitable"] is False
+        assert score.score == 0.6
 
     def test_score_not_reachable(self):
         """Test scoring unreachable vulnerability."""
@@ -149,7 +204,7 @@ class TestTaintTrackingScorer:
         score = scorer.score(taint_result)
 
         assert score.available is True
-        assert score.score == 0.0  # Not reachable = not exploitable
+        assert score.score == 0.0  # No path found, not proof of safety
 
     def test_score_no_result(self):
         """Test scoring without taint tracking result."""

@@ -661,7 +661,8 @@ class TestRoundFourConfidenceUnification:
         # A3: finding.confidence (0-1) mirrors multi-dim result.confidence.
         assert candidate.finding.confidence == 0.85
         # A3: exploitability verdict persisted on the finding.
-        assert candidate.finding.exploitability == ExploitabilityStatus.EXPLOITABLE.value
+        # Caller-supplied verdicts are gated before persistence.
+        assert candidate.finding.exploitability == ExploitabilityStatus.NEEDS_REVIEW.value
 
 
 class TestRoundTwoThreeCandidatePropagation:
@@ -788,7 +789,7 @@ class TestCandidateExploitabilityMapping:
         # A2: confidence is the real Round-4 score (0-100), NOT always 0.
         assert meta["confidence"] == 90.0
         # A2: status is the persisted exploitability verdict, NOT None.
-        assert meta["status"] == ExploitabilityStatus.EXPLOITABLE.value
+        assert meta["status"] == ExploitabilityStatus.NEEDS_REVIEW.value
         assert meta["source"] == "multi_round_audit"
 
     def test_metadata_defaults_when_no_verdict(self):
@@ -837,8 +838,8 @@ class TestSeverityFloorP6:
 
         result = await executor._verify_exploitability(candidate)
 
-        assert result.status != ExploitabilityStatus.NOT_EXPLOITABLE
-        assert result.status == ExploitabilityStatus.UNLIKELY
+        assert result.status == ExploitabilityStatus.NEEDS_REVIEW
+        assert result.severity_adjustment is None
 
 
 class TestSourceType:

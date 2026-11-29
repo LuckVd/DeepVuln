@@ -275,15 +275,9 @@ class TestRoundFourExecutorLLM:
 
             result = await executor._verify_exploitability(sample_candidate)
 
-            # P5-01d: multi-dimensional scoring produces conclusive result without LLM
-            # reachable(no) + user_input(yes) + sanitizer(no) + attack_surface(no) -> UNLIKELY
-            # LLM is NOT called because scoring is conclusive
-            # Audit 2026-09: was NOT_EXPLOITABLE while a failed taint trace
-            # dragged the fused score to the not-exploitable floor; with the
-            # failure correctly excluded the verdict is the evidence-backed
-            # UNLIKELY instead of a strong negative.
+            # Callers/markers support review, not a positive or negative proof.
             mock_llm_client.complete_with_context.assert_not_called()
-            assert result.status == ExploitabilityStatus.UNLIKELY
+            assert result.status == ExploitabilityStatus.CONDITIONAL
 
     @pytest.mark.asyncio
     async def test_llm_not_called_for_exploitable(
@@ -355,12 +349,9 @@ class TestRoundFourExecutorLLM:
 
             result = await executor._verify_exploitability(sample_candidate)
 
-            # Audit 2026-09: was NOT_EXPLOITABLE while a failed taint trace
-            # dragged the fused score to the not-exploitable floor; with the
-            # failure correctly excluded the verdict is the evidence-backed
-            # UNLIKELY.
+            # A heuristic caller relation is supporting evidence only.
             mock_llm_client.complete_with_context.assert_not_called()
-            assert result.status == ExploitabilityStatus.UNLIKELY
+            assert result.status == ExploitabilityStatus.CONDITIONAL
 
     @pytest.mark.asyncio
     async def test_llm_failure_fallback(self, tmp_path, sample_candidate):
@@ -398,11 +389,8 @@ class TestRoundFourExecutorLLM:
             # Should not raise, should fallback to NEEDS_REVIEW (keep original status)
             result = await executor._verify_exploitability(sample_candidate)
 
-            # Audit 2026-09: was NOT_EXPLOITABLE while a failed taint trace
-            # dragged the fused score to the not-exploitable floor; with the
-            # failure correctly excluded the verdict is the evidence-backed
-            # UNLIKELY (LLM failure does not fabricate a strong negative).
-            assert result.status == ExploitabilityStatus.UNLIKELY
+            # Failure/absence of LLM evidence does not establish safety.
+            assert result.status == ExploitabilityStatus.CONDITIONAL
 
 
 class TestExploitabilityStatusMapping:

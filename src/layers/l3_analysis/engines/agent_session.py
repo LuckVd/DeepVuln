@@ -32,6 +32,7 @@ from typing import Any
 from src.core.exceptions.llm import LLMError, LLMRateLimitError
 from src.core.logger.logger import get_logger
 from src.core.utils.json_parser import robust_json_loads
+from src.layers.l3_analysis.engines.file_chunks import chunk_summary
 
 # Directory names never entered by grep/list_dir (mirrors engine discovery).
 _SKIP_DIRECTORIES = {
@@ -61,6 +62,7 @@ _HISTORY_CHAR_BUDGET = 240_000
 _WRAP_UP_STEP_MARGIN = 3          # inject reminder this many steps before cap
 _WRAP_UP_TOKEN_RATIO = 0.8        # ... or at this fraction of token budget
 _GRACE_ROUNDS_AFTER_WRAP_UP = 3   # hard stop this many rounds after reminder
+_RATE_LIMIT_MAX_BACKOFFS = 3      # rate-limit backoffs per round (MERO-22 probe)
 
 
 @dataclass
@@ -74,8 +76,23 @@ class AgentSessionResult:
     steps: int = 0
     tokens: int = 0
     tool_calls: int = 0
-    stop_reason: str = "submitted"  # submitted | step_cap | token_cap | stopped | content_fallback
+    stop_reason: str = "submitted"  # submitted | step_cap | token_cap | stopped | content_fallback | submission_invalid
     tool_stats: dict[str, int] = field(default_factory=dict)
+    # -- MERO-22 stage-1 process ledger -------------------------------------
+    #: Per-LLM-round records: {step, prompt_tokens, completion_tokens,
+    #: total_tokens, attempts, retried, error}. Failures/retries live here,
+    #: so the token ledger can itemize them separately.
+    call_log: list[dict[str, Any]] = field(default_factory=list)
+    #: Per-tool-call records: {name, args (sanitized), output_chars}.
+    tool_log: list[dict[str, Any]] = field(default_factory=list)
+    #: path -> {"ranges": [[start, end], ...], "lines_read": n} reconstructed
+    #: from read_file calls — the session's *actual* analysis scope.
+    file_coverage: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Raw submissions that failed the candidate contract (kept verbatim for
+    #: FN attribution; never converted into placeholder Findings).
+    invalid_candidates: list[dict[str, Any]] = field(default_factory=list)
+    #: Whether the one-shot "complete your fields" re-ask was used.
+    reask_used: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +222,21 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 # ---------------------------------------------------------------------------
 # Tool execution
 # ---------------------------------------------------------------------------
+
+#: Args keys worth keeping in the per-tool-call ledger (bounded, no payloads).
+_LEDGER_ARG_KEYS = ("path", "start_line", "end_line", "pattern", "glob",
+                    "max_results", "file", "function")
+
+
+def _sanitize_tool_args(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Bounded arg snapshot for the process ledger (no content payloads)."""
+    out: dict[str, Any] = {"tool": name}
+    for key in _LEDGER_ARG_KEYS:
+        if key in args and args[key] is not None:
+            val = args[key]
+            out[key] = str(val)[:200]
+    return out
+
 
 class ToolBox:
     """Read-only, path-validated tool implementations."""
@@ -417,6 +449,9 @@ class AgentSession:
         ]
         wrap_up_injected = False
         rounds_since_wrap_up = 0
+        # MERO-22: set after a re-ask; the next submit_findings then REPLACES
+        # the merged result instead of appending to it (idempotent resubmit).
+        awaiting_resubmission = False
 
         while result.steps < self.max_steps:
             if self.stop_check():
@@ -443,9 +478,21 @@ class AgentSession:
                     )
                     break
 
-            response = await self._call_llm(messages)
+            call_record: dict[str, Any] = {"step": result.steps + 1, "attempts": []}
+            response = await self._call_llm(messages, call_record)
             result.steps += 1
             result.tokens += response.usage.total_tokens
+            usage = response.usage
+            call_record.update(
+                {
+                    "prompt_tokens": getattr(usage, "prompt_tokens", 0),
+                    "completion_tokens": getattr(usage, "completion_tokens", 0),
+                    "total_tokens": getattr(usage, "total_tokens", 0),
+                    "retried": any(a.get("error") for a in call_record["attempts"]),
+                }
+            )
+            call_record.pop("attempts")
+            result.call_log.append(call_record)
 
             if response.tool_calls:
                 messages.append({
@@ -475,12 +522,27 @@ class AgentSession:
                         })
                         continue
                     if name == "submit_findings":
-                        self._merge_submission(result, args)
-                        submitted = True
-                        result.stop_reason = "submitted"
-                        break
+                        submitted = self._handle_submission(
+                            result, args, messages, tc.get("id", ""),
+                            awaiting_resubmission,
+                        )
+                        awaiting_resubmission = (
+                            result.reask_used and not submitted
+                        )
+                        if submitted:
+                            if result.stop_reason != "submission_invalid":
+                                result.stop_reason = "submitted"
+                            break
+                        # Re-ask in flight: keep looping (the tool response
+                        # message was appended by _handle_submission).
+                        continue
                     output = self.toolbox.execute(name, args)
                     result.tool_stats[name] = result.tool_stats.get(name, 0) + 1
+                    result.tool_log.append(
+                        {"name": name, "args": _sanitize_tool_args(name, args),
+                         "output_chars": len(output)}
+                    )
+                    self._record_coverage(result, name, args)
                     self.logger.debug(
                         f"AgentSession tool {name}({str(args)[:120]}) -> "
                         f"{len(output)} chars"
@@ -525,10 +587,140 @@ class AgentSession:
 
     # -- internals -----------------------------------------------------------
 
-    async def _call_llm(self, messages: list[dict[str, Any]]) -> Any:
-        """One LLM round through the global concurrency manager, one retry."""
+    def _handle_submission(
+        self,
+        result: AgentSessionResult,
+        args: dict[str, Any],
+        messages: list[dict[str, Any]],
+        tool_call_id: str,
+        awaiting_resubmission_flag: bool,
+    ) -> bool:
+        """Merge a submit_findings call, enforcing the candidate contract.
+
+        Returns True when the session may end ("submitted"). Invalid
+        candidates trigger exactly one re-ask (fields completed on the next
+        submission); when no re-ask budget remains they stay only in
+        ``invalid_candidates`` (raw output preserved for FN attribution) and
+        the session still ends as submitted — never inventing findings from
+        placeholders.
+        """
+        from src.layers.l3_analysis.engines.candidate_contract import (
+            validate_candidate,
+        )
+
+        findings = [i for i in (args.get("findings") or []) if isinstance(i, dict)]
+        suspicious = [i for i in (args.get("suspicious_code") or []) if isinstance(i, dict)]
+
+        ok_findings: list[dict] = []
+        bad_findings: list[tuple[dict, list[str]]] = []
+        for item in findings:
+            valid, missing, _ev = validate_candidate(item, strict=False)
+            (ok_findings if valid else bad_findings).append(
+                item if valid else (item, missing)
+            )
+        ok_susp: list[dict] = []
+        bad_susp: list[tuple[dict, list[str]]] = []
+        for item in suspicious:
+            valid, missing, _ev = validate_candidate(item, strict=True)
+            (ok_susp if valid else bad_susp).append(
+                item if valid else (item, missing)
+            )
+
+        if awaiting_resubmission_flag:
+            # Resubmission replaces the previous partial merge wholesale.
+            result.findings = ok_findings
+            result.suspicious_code = ok_susp
+            result.invalid_candidates = []
+        else:
+            result.findings.extend(ok_findings)
+            result.suspicious_code.extend(ok_susp)
+
+        for item, missing in bad_findings:
+            result.invalid_candidates.append(
+                {"kind": "finding", "missing_fields": missing, "raw": item}
+            )
+        for item, missing in bad_susp:
+            result.invalid_candidates.append(
+                {"kind": "suspicious_code", "missing_fields": missing, "raw": item}
+            )
+
+        if args.get("summary"):
+            result.summary = args["summary"]
+        if args.get("security_score") is not None:
+            try:
+                result.security_score = float(args["security_score"])
+            except (TypeError, ValueError):
+                pass
+
+        all_bad = bad_findings + bad_susp
+        if not all_bad:
+            return True
+
+        # One re-ask, only while budget allows it. After the re-ask budget is
+        # gone, invalid candidates are final (recorded, not fabricated).
+        can_reask = (
+            not result.reask_used
+            and result.steps < self.max_steps - 1
+            and result.tokens < int(self.token_budget * 0.95)
+        )
+        if can_reask:
+            result.reask_used = True
+            missing_union = sorted({m for _, m in all_bad for m in m})
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": (
+                    f"提交已接收，但有 {len(all_bad)} 条候选未通过输出契约检查"
+                    f"（缺字段: {', '.join(missing_union)}）。"
+                    "请立即重新调用 submit_findings，完整提交全部结论，"
+                    "每条候选必须带 file（仓库相对路径）、type（漏洞机制）、"
+                    "line（正整数行号）"
+                    + ("、code_snippet（引用的漏洞代码）" if "code_snippet" in missing_union else "")
+                    + "。无法补全字段的条目请直接放弃，不要编造。"
+                ),
+            })
+            return False
+
+        result.stop_reason = "submission_invalid"
+        return True
+
+    def _record_coverage(
+        self, result: AgentSessionResult, name: str, args: dict[str, Any]
+    ) -> None:
+        """Track actually-read line ranges from read_file calls."""
+        if name != "read_file":
+            return
+        path = str(args.get("path") or "").replace("\\", "/")
+        if not path:
+            return
+        start = args.get("start_line")
+        try:
+            start = max(1, int(start)) if start is not None else 1
+        except (TypeError, ValueError):
+            start = 1
+        try:
+            end = int(args.get("end_line")) if args.get("end_line") is not None else start + _MAX_READ_LINES - 1
+        except (TypeError, ValueError):
+            end = start + _MAX_READ_LINES - 1
+        entry = result.file_coverage.setdefault(
+            path, {"ranges": [], "lines_read": 0}
+        )
+        entry["ranges"].append([start, min(end, start + _MAX_READ_LINES - 1)])
+        entry["lines_read"] += min(end, start + _MAX_READ_LINES - 1) - start + 1
+
+    async def _call_llm(
+        self, messages: list[dict[str, Any]], call_record: dict[str, Any] | None = None
+    ) -> Any:
+        """One LLM round through the global concurrency manager, one retry.
+
+        When ``call_record`` is given, each attempt (including the failing
+        ones — retries are itemized in the token ledger) is appended as
+        ``{"attempt": n, "error": str}``.
+        """
         last_error: Exception | None = None
-        for attempt in range(2):
+        normal_attempts = 0
+        rate_limit_backoffs = 0
+        while normal_attempts < 2:
             try:
                 if self.llm_manager is not None:
                     async with self.llm_manager:
@@ -538,11 +730,33 @@ class AgentSession:
                 return await self.llm.complete_with_messages(
                     messages, tools=TOOL_DEFINITIONS
                 )
-            except LLMRateLimitError:
-                raise  # let the concurrency manager adapt
+            except LLMRateLimitError as e:
+                last_error = e
+                rate_limit_backoffs += 1
+                if rate_limit_backoffs > _RATE_LIMIT_MAX_BACKOFFS:
+                    raise  # let the concurrency manager / caller adapt
+                # Honor the endpoint's backoff contract (Agent Plan throttles
+                # in 60s windows; a 2s retry burned whole sessions in the
+                # MERO-22 probe). Backoffs don't consume the normal retry.
+                wait = min(max(int(getattr(e, "retry_after", 0) or 0), 15), 90)
+                if call_record is not None:
+                    call_record["attempts"].append(
+                        {"attempt": normal_attempts + 1, "rate_limited": True,
+                         "backoff_s": wait, "error": str(e)}
+                    )
+                self.logger.warning(
+                    f"Rate limited; backing off {wait}s "
+                    f"(backoff {rate_limit_backoffs}/{_RATE_LIMIT_MAX_BACKOFFS})"
+                )
+                await asyncio.sleep(wait)
             except LLMError as e:
                 last_error = e
-                if attempt == 0:
+                normal_attempts += 1
+                if call_record is not None:
+                    call_record["attempts"].append(
+                        {"attempt": normal_attempts, "error": str(e)}
+                    )
+                if normal_attempts < 2:
                     await asyncio.sleep(2)
         raise last_error  # type: ignore[misc]
 
@@ -559,6 +773,23 @@ class AgentSession:
         except Exception:  # noqa: BLE001 — malformed args feed back as errors
             return None
         return data if isinstance(data, dict) else None
+
+    def _merge_submission(self, result: AgentSessionResult, args: dict[str, Any]) -> None:
+        """Raw merge without contract validation (kept for callers that
+        pre-validated items; the session loop uses _handle_submission)."""
+        for item in args.get("findings") or []:
+            if isinstance(item, dict):
+                result.findings.append(item)
+        for item in args.get("suspicious_code") or []:
+            if isinstance(item, dict):
+                result.suspicious_code.append(item)
+        if args.get("summary"):
+            result.summary = args["summary"]
+        if args.get("security_score") is not None:
+            try:
+                result.security_score = float(args["security_score"])
+            except (TypeError, ValueError):
+                pass
 
     def _merge_submission(self, result: AgentSessionResult, args: dict[str, Any]) -> None:
         for item in args.get("findings") or []:
@@ -609,8 +840,15 @@ def build_task_brief(
     vulnerability_focus: list[str] | None,
     language: str | None = None,
     framework: str | None = None,
+    chunk_plans: dict[str, list[dict]] | None = None,
 ) -> str:
-    """First user message: what to audit, where to start, what to focus on."""
+    """First user message: what to audit, where to start, what to focus on.
+
+    ``chunk_plans`` maps a repo-relative file path to its planned chunks
+    (from ``file_chunks.plan_file_chunks``). Oversized files are no longer
+    excluded from analysis — the brief tells the session exactly which global
+    line ranges to read, and unaudited chunks become recorded coverage gaps.
+    """
     parts = [
         f"## 审计任务: {task_name}",
         f"**模块目录:** `{module_dir}`",
@@ -627,6 +865,16 @@ def build_task_brief(
         parts.append(f"- {f}")
     if len(files) > 30:
         parts.append(f"- ...（共 {len(files)} 个）")
+    if chunk_plans:
+        parts.append("")
+        parts.append(
+            "**大文件分块计划（以下文件超过单次可读规模，已按函数/类分块，"
+            "行号为全局行号；请逐块用 read_file(start_line, end_line) 读取并审查，"
+            "确保每个块都被覆盖）:**"
+        )
+        for rel, chunks in chunk_plans.items():
+            parts.append(f"- `{rel}`（{len(chunks)} 块）:")
+            parts.append(chunk_summary(chunks))
     parts.append("")
     parts.append(
         "请自主决定审计路径：先读入口文件，按需用 grep/调用链/攻击路径追查证据，"
@@ -635,4 +883,9 @@ def build_task_brief(
         "title/description/recommendation 使用中文。依据实际调用证据判断 user_controlled，"
         "不要凭空假设。"
     )
+    if chunk_plans:
+        parts.append(
+            "对分块文件：无法完成读取的块必须在 summary 中明确列出"
+            "（块 id 与行范围）——未读不等于已判定安全。"
+        )
     return "\n".join(parts)

@@ -2,6 +2,11 @@
 
 import pytest
 
+from src.layers.l3_analysis.evidence_policy import (
+    EVIDENCE_SCHEMA_VERSION,
+    build_codeql_flow_evidence,
+)
+
 from src.layers.l3_analysis.reporting import (
     ReportStatus,
     STATUS_PRIORITY,
@@ -16,13 +21,24 @@ from src.layers.l3_analysis.reporting import (
 )
 
 
+@pytest.fixture
+def verified_metadata(tmp_path):
+    (tmp_path / "test.py").write_text("value = input()\n" + "# flow\n" * 8 + "eval(value)\n")
+    record = build_codeql_flow_evidence(
+        path=[{"file": "test.py", "line": 1}, {"file": "test.py", "line": 10}],
+        rule_id="py/code-injection", tool_version="2.20.0", source_path=tmp_path,
+    )
+    assert record is not None
+    return {"evidence_schema_version": EVIDENCE_SCHEMA_VERSION, "verified_evidence": [record]}
+
+
 class MockFinding:
     """Mock Finding for testing."""
 
     def __init__(
         self,
         finding_id="test-001",
-        rule_id="rule-001",
+        rule_id="py/code-injection",
         source="semgrep",
         severity="high",
         exploitability=None,
@@ -194,9 +210,9 @@ class TestIsSuppressed:
 class TestMapToReportStatus:
     """Test map_to_report_status function."""
 
-    def test_exploitable_mapping(self):
-        """Test exploitable mapping."""
-        finding = MockFinding(final_status="exploitable")
+    def test_exploitable_mapping(self, verified_metadata):
+        """A cached positive maps to exploitable only with qualified evidence."""
+        finding = MockFinding(final_status="exploitable", metadata=verified_metadata)
         result = map_to_report_status(finding)
         assert result == ReportStatus.EXPLOITABLE
 
@@ -206,11 +222,11 @@ class TestMapToReportStatus:
         result = map_to_report_status(finding)
         assert result == ReportStatus.CONDITIONAL
 
-    def test_not_exploitable_mapping(self):
-        """Test not_exploitable -> informational."""
+    def test_unverified_not_exploitable_mapping(self):
+        """An unsupported safety label remains actionable, not informational."""
         finding = MockFinding(final_status="not_exploitable")
         result = map_to_report_status(finding)
-        assert result == ReportStatus.INFORMATIONAL
+        assert result == ReportStatus.CONDITIONAL
 
     def test_informational_mapping(self):
         """Test informational mapping."""
@@ -268,10 +284,10 @@ class TestGetFinalStatusValue:
 class TestApplyReportStatus:
     """Test apply_report_status function."""
 
-    def test_apply_basic(self):
+    def test_apply_basic(self, verified_metadata):
         """Test basic application."""
         findings = [
-            MockFinding(finding_id="f1", final_status="exploitable"),
+            MockFinding(finding_id="f1", final_status="exploitable", metadata=verified_metadata),
             MockFinding(finding_id="f2", final_status="conditional"),
             MockFinding(finding_id="f3", final_status="informational"),
         ]
@@ -289,10 +305,10 @@ class TestApplyReportStatus:
         assert counts["exploitable"] == 0
         assert counts["conditional"] == 0
 
-    def test_apply_with_suppressed(self):
+    def test_apply_with_suppressed(self, verified_metadata):
         """Test with suppressed findings."""
         findings = [
-            MockFinding(finding_id="f1", final_status="exploitable"),
+            MockFinding(finding_id="f1", final_status="exploitable", metadata=verified_metadata),
             MockFinding(finding_id="f2", metadata={"suppressed": True}),
         ]
         counts = apply_report_status(findings)
@@ -307,11 +323,11 @@ class TestApplyReportStatus:
 class TestSortByReportStatus:
     """Test sort_by_report_status function."""
 
-    def test_sort_descending(self):
+    def test_sort_descending(self, verified_metadata):
         """Test descending sort."""
         findings = [
             MockFinding(finding_id="f1", final_status="informational"),
-            MockFinding(finding_id="f2", final_status="exploitable"),
+            MockFinding(finding_id="f2", final_status="exploitable", metadata=verified_metadata),
             MockFinding(finding_id="f3", final_status="conditional"),
         ]
         sorted_findings = sort_by_report_status(findings)
@@ -319,10 +335,10 @@ class TestSortByReportStatus:
         assert sorted_findings[1].final_status == "conditional"
         assert sorted_findings[2].final_status == "informational"
 
-    def test_sort_ascending(self):
+    def test_sort_ascending(self, verified_metadata):
         """Test ascending sort."""
         findings = [
-            MockFinding(finding_id="f1", final_status="exploitable"),
+            MockFinding(finding_id="f1", final_status="exploitable", metadata=verified_metadata),
             MockFinding(finding_id="f2", final_status="informational"),
             MockFinding(finding_id="f3", final_status="conditional"),
         ]
@@ -338,10 +354,10 @@ class TestSortByReportStatus:
 class TestFilterNonSuppressed:
     """Test filter_non_suppressed function."""
 
-    def test_filter_basic(self):
+    def test_filter_basic(self, verified_metadata):
         """Test basic filtering."""
         findings = [
-            MockFinding(finding_id="f1", final_status="exploitable"),
+            MockFinding(finding_id="f1", final_status="exploitable", metadata=verified_metadata),
             MockFinding(finding_id="f2", metadata={"suppressed": True}),
             MockFinding(finding_id="f3", final_status="conditional"),
         ]
@@ -349,10 +365,10 @@ class TestFilterNonSuppressed:
         assert len(filtered) == 2
         assert all(f.id != "f2" for f in filtered)
 
-    def test_filter_all_non_suppressed(self):
+    def test_filter_all_non_suppressed(self, verified_metadata):
         """Test all non-suppressed."""
         findings = [
-            MockFinding(finding_id="f1", final_status="exploitable"),
+            MockFinding(finding_id="f1", final_status="exploitable", metadata=verified_metadata),
             MockFinding(finding_id="f2", final_status="conditional"),
         ]
         filtered = filter_non_suppressed(findings)
@@ -375,10 +391,10 @@ class TestFilterNonSuppressed:
 class TestGetActionableFindings:
     """Test get_actionable_findings function."""
 
-    def test_actionable_basic(self):
+    def test_actionable_basic(self, verified_metadata):
         """Test basic actionable filtering."""
         findings = [
-            MockFinding(finding_id="f1", final_status="exploitable"),
+            MockFinding(finding_id="f1", final_status="exploitable", metadata=verified_metadata),
             MockFinding(finding_id="f2", final_status="conditional"),
             MockFinding(finding_id="f3", final_status="informational"),
         ]
@@ -386,10 +402,10 @@ class TestGetActionableFindings:
         assert len(actionable) == 2
         assert all(f.id != "f3" for f in actionable)
 
-    def test_actionable_only_exploitable(self):
+    def test_actionable_only_exploitable(self, verified_metadata):
         """Test only exploitable."""
         findings = [
-            MockFinding(finding_id="f1", final_status="exploitable"),
+            MockFinding(finding_id="f1", final_status="exploitable", metadata=verified_metadata),
             MockFinding(finding_id="f2", final_status="informational"),
         ]
         actionable = get_actionable_findings(findings)
@@ -432,11 +448,11 @@ class TestNoConfirmedInOutput:
 class TestEdgeCases:
     """Test edge cases."""
 
-    def test_finding_with_all_metadata(self):
-        """Test finding with all metadata fields."""
+    def test_finding_with_all_metadata(self, verified_metadata):
+        """Test finding with metadata and a qualified matching positive."""
         finding = MockFinding(
             finding_id="f1",
-            rule_id="r1",
+            rule_id="py/code-injection",
             source="semgrep",
             severity="high",
             exploitability="exploitable",
@@ -444,7 +460,7 @@ class TestEdgeCases:
             final_score=0.9,
             duplicate_count=0,
             related_engines=["semgrep"],
-            metadata={"key": "value"},
+            metadata={**verified_metadata, "key": "value"},
         )
         result = map_to_report_status(finding)
         assert result == ReportStatus.EXPLOITABLE
@@ -459,9 +475,9 @@ class TestEdgeCases:
         # Should handle uppercase
         assert result == ReportStatus.EXPLOITABLE or result == ReportStatus.CONDITIONAL
 
-    def test_whitespace_status(self):
-        """Test whitespace in status."""
-        finding = MockFinding(final_status="  exploitable  ")
+    def test_whitespace_status(self, verified_metadata):
+        """Whitespace normalization does not discard a qualified positive."""
+        finding = MockFinding(final_status="  exploitable  ", metadata=verified_metadata)
         result = map_to_report_status(finding)
         assert result == ReportStatus.EXPLOITABLE
 
@@ -470,12 +486,13 @@ class TestEdgeCases:
         counts = apply_report_status([])
         assert counts == {"exploitable": 0, "conditional": 0, "informational": 0, "suppressed": 0}
 
-    def test_large_batch(self):
-        """Test large batch of findings."""
+    def test_large_batch(self, verified_metadata):
+        """Qualified positives preserve batch counts alongside review and info."""
         findings = [
             MockFinding(
                 finding_id=f"f{i}",
-                final_status=["exploitable", "conditional", "informational"][i % 3]
+                final_status=["exploitable", "conditional", "informational"][i % 3],
+                metadata=verified_metadata if i % 3 == 0 else {},
             )
             for i in range(100)
         ]

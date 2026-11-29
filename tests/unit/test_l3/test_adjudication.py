@@ -2,6 +2,11 @@
 
 import pytest
 
+from src.layers.l3_analysis.evidence_policy import (
+    EVIDENCE_SCHEMA_VERSION,
+    build_codeql_flow_evidence,
+)
+
 from src.layers.l3_analysis.adjudication import (
     AdjudicationResult,
     AdjudicationSummary,
@@ -18,13 +23,24 @@ from src.layers.l3_analysis.adjudication import (
 )
 
 
+@pytest.fixture
+def verified_metadata(tmp_path):
+    (tmp_path / "test.py").write_text("value = input()\n" + "# flow\n" * 8 + "eval(value)\n")
+    record = build_codeql_flow_evidence(
+        path=[{"file": "test.py", "line": 1}, {"file": "test.py", "line": 10}],
+        rule_id="py/code-injection", tool_version="2.20.0", source_path=tmp_path,
+    )
+    assert record is not None
+    return {"evidence_schema_version": EVIDENCE_SCHEMA_VERSION, "verified_evidence": [record]}
+
+
 class MockFinding:
     """Mock Finding object for testing."""
 
     def __init__(
         self,
         finding_id="test-001",
-        rule_id="rule-001",
+        rule_id="py/code-injection",
         severity="high",
         exploitability=None,
         final_score=0.8,
@@ -139,21 +155,23 @@ class TestApplyExploitabilityOverride:
     """Test apply_exploitability_override function."""
 
     def test_not_exploitable_override(self):
-        """Test NOT_EXPLOITABLE unconditional override."""
+        """Unverified safety claims remain conditional and need review."""
         finding = MockFinding(severity="critical", exploitability="not_exploitable")
         result = apply_exploitability_override(finding)
 
-        assert result.final_status == FinalStatus.NOT_EXPLOITABLE
+        assert result.final_status == FinalStatus.CONDITIONAL
+        assert finding.exploitability == "needs_review"
         assert result.override_applied is True
-        assert finding.final_status == FinalStatus.NOT_EXPLOITABLE
+        assert finding.final_status == FinalStatus.CONDITIONAL
 
     def test_not_exploitable_with_high_severity(self):
-        """Test NOT_EXPLOITABLE overrides HIGH severity."""
+        """High severity does not make an unsupported safety claim trusted."""
         finding = MockFinding(severity="high", exploitability="not_exploitable")
         result = apply_exploitability_override(finding)
 
-        assert result.final_status == FinalStatus.NOT_EXPLOITABLE
-        assert "overrides" in result.override_reason.lower()
+        assert result.final_status == FinalStatus.CONDITIONAL
+        assert finding.exploitability == "needs_review"
+        assert "no exclusion evidence" in result.override_reason.lower()
 
     def test_unlikely_with_high_downgrade(self):
         """Test UNLIKELY + HIGH → CONDITIONAL."""
@@ -180,11 +198,11 @@ class TestApplyExploitabilityOverride:
         assert result.final_status == FinalStatus.CONDITIONAL
         assert result.override_applied is False
 
-    def test_exploitable_with_high(self):
-        """Test EXPLOITABLE + HIGH + dataflow_backed → EXPLOITABLE."""
+    def test_exploitable_with_high(self, verified_metadata):
+        """Test EXPLOITABLE + HIGH + qualified flow → EXPLOITABLE."""
         finding = MockFinding(
             severity="high", exploitability="exploitable",
-            metadata={"dataflow_backed": True},
+            metadata=verified_metadata,
         )
         result = apply_exploitability_override(finding)
 
@@ -209,30 +227,31 @@ class TestApplyExploitabilityOverride:
 
         assert result.final_status == FinalStatus.CONDITIONAL
 
-    def test_exploitable_dataflow_backed_false_downgraded(self):
+    @pytest.mark.parametrize("legacy_flag", [True, False])
+    def test_legacy_dataflow_backed_flag_does_not_confirm(self, legacy_flag):
         finding = MockFinding(
             severity="high", exploitability="exploitable",
-            metadata={"dataflow_backed": False},
+            metadata={"dataflow_backed": legacy_flag},
         )
         result = apply_exploitability_override(finding)
 
         assert result.final_status == FinalStatus.CONDITIONAL
 
-    def test_exploitable_medium_with_dataflow_still_conditional(self):
+    def test_exploitable_medium_with_dataflow_still_conditional(self, verified_metadata):
         """Severity rule unchanged: MEDIUM stays CONDITIONAL even backed."""
         finding = MockFinding(
             severity="medium", exploitability="exploitable",
-            metadata={"dataflow_backed": True},
+            metadata=verified_metadata,
         )
         result = apply_exploitability_override(finding)
 
         assert result.final_status == FinalStatus.CONDITIONAL
 
-    def test_exploitable_with_critical(self):
-        """Test EXPLOITABLE + CRITICAL + dataflow_backed → EXPLOITABLE."""
+    def test_exploitable_with_critical(self, verified_metadata):
+        """Test EXPLOITABLE + CRITICAL + qualified flow → EXPLOITABLE."""
         finding = MockFinding(
             severity="critical", exploitability="exploitable",
-            metadata={"dataflow_backed": True},
+            metadata=verified_metadata,
         )
         result = apply_exploitability_override(finding)
 
@@ -271,11 +290,11 @@ class TestApplyExploitabilityOverride:
         assert result.override_applied is False
         assert "default" in result.override_reason.lower()
 
-    def test_confirmed_alias(self):
+    def test_confirmed_alias(self, verified_metadata):
         """Test 'confirmed' as alias for 'exploitable'."""
         finding = MockFinding(
             severity="high", exploitability="confirmed",
-            metadata={"dataflow_backed": True},
+            metadata=verified_metadata,
         )
         result = apply_exploitability_override(finding)
 
@@ -286,7 +305,8 @@ class TestApplyExploitabilityOverride:
         finding = MockFinding(severity="critical", exploitability="safe")
         result = apply_exploitability_override(finding)
 
-        assert result.final_status == FinalStatus.NOT_EXPLOITABLE
+        assert result.final_status == FinalStatus.CONDITIONAL
+        assert finding.exploitability == "needs_review"
 
 
 class TestValidateNoConflict:
@@ -329,11 +349,11 @@ class TestAdjudicateFindings:
     """Test adjudicate_findings function."""
 
     @pytest.mark.asyncio
-    async def test_batch_adjudication(self):
+    async def test_batch_adjudication(self, verified_metadata):
         """Test adjudicating multiple findings."""
         # Use different rule_ids to avoid consistency conflicts
         findings = [
-            MockFinding(finding_id="f1", rule_id="rule-a", severity="critical", exploitability="exploitable", metadata={"dataflow_backed": True}),
+            MockFinding(finding_id="f1", rule_id="py/code-injection", severity="critical", exploitability="exploitable", metadata=verified_metadata),
             MockFinding(finding_id="f2", rule_id="rule-b", severity="high", exploitability="not_exploitable"),
             MockFinding(finding_id="f3", rule_id="rule-c", severity="medium", exploitability="possible"),
         ]
@@ -342,8 +362,8 @@ class TestAdjudicateFindings:
 
         assert summary.total_findings == 3
         assert summary.by_status["exploitable"] == 1
-        assert summary.by_status["not_exploitable"] == 1
-        assert summary.by_status["conditional"] == 1
+        assert summary.by_status["not_exploitable"] == 0
+        assert summary.by_status["conditional"] == 2
         # P4-03: Consistency check should pass
         assert summary.consistency_check is not None
         assert summary.consistency_check["passed"] is True
@@ -377,26 +397,33 @@ class TestAdjudicateFindings:
 
         result, summary = await adjudicate_findings(findings, validate=True)
 
-        # No conflict because override correctly sets NOT_EXPLOITABLE
+        # An unsupported safety claim remains reviewable, without conflict.
         assert summary.conflicts_detected == 0
-        assert findings[0].final_status == FinalStatus.NOT_EXPLOITABLE
+        assert findings[0].final_status == FinalStatus.CONDITIONAL
+        assert findings[0].exploitability == "needs_review"
 
 
 class TestGetFinalStatus:
     """Test get_final_status function."""
 
-    def test_existing_status(self):
-        """Test getting existing final_status."""
-        finding = MockFinding()
+    def test_existing_qualified_status(self, verified_metadata):
+        """A cached positive status still requires matching canonical evidence."""
+        finding = MockFinding(metadata=verified_metadata)
         finding.final_status = FinalStatus.EXPLOITABLE
 
         assert get_final_status(finding) == FinalStatus.EXPLOITABLE
 
-    def test_computes_if_not_set(self):
+    @pytest.mark.parametrize("cached", [FinalStatus.EXPLOITABLE, "exploitable", FinalStatus.NOT_EXPLOITABLE, "not_exploitable"])
+    def test_unverified_cached_verdict_remains_conditional(self, cached):
+        finding = MockFinding(metadata={"dataflow_backed": True})
+        finding.final_status = cached
+        assert get_final_status(finding) == FinalStatus.CONDITIONAL
+
+    def test_computes_if_not_set(self, verified_metadata):
         """Test computing status if not set."""
         finding = MockFinding(
             severity="high", exploitability="exploitable",
-            metadata={"dataflow_backed": True},
+            metadata=verified_metadata,
         )
         finding.final_status = None
 
@@ -417,9 +444,9 @@ class TestGetFinalStatus:
 class TestIsExploitable:
     """Test is_exploitable function."""
 
-    def test_exploitable_true(self):
-        """Test EXPLOITABLE returns True."""
-        finding = MockFinding()
+    def test_qualified_exploitable_true(self, verified_metadata):
+        """A cached EXPLOITABLE with qualified evidence returns True."""
+        finding = MockFinding(metadata=verified_metadata)
         finding.final_status = FinalStatus.EXPLOITABLE
 
         assert is_exploitable(finding) is True
@@ -456,12 +483,12 @@ class TestRequiresAction:
 
         assert requires_action(finding) is True
 
-    def test_not_exploitable_no_action(self):
-        """Test NOT_EXPLOITABLE does not require action."""
+    def test_unverified_not_exploitable_still_requires_action(self):
+        """An unsupported safety label cannot remove a finding from review."""
         finding = MockFinding()
         finding.final_status = FinalStatus.NOT_EXPLOITABLE
 
-        assert requires_action(finding) is False
+        assert requires_action(finding) is True
 
     def test_informational_no_action(self):
         """Test INFORMATIONAL does not require action."""
@@ -567,30 +594,30 @@ class TestEdgeCases:
         # severity should remain critical
         assert finding.severity == "critical"
 
-    def test_case_insensitive_exploitability(self):
+    def test_case_insensitive_exploitability(self, verified_metadata):
         """Test case-insensitive exploitability matching."""
         finding = MockFinding(
             severity="high", exploitability="EXPLOITABLE",
-            metadata={"dataflow_backed": True},
+            metadata=verified_metadata,
         )
         result = apply_exploitability_override(finding)
 
         assert result.final_status == FinalStatus.EXPLOITABLE
 
-    def test_whitespace_in_exploitability(self):
+    def test_whitespace_in_exploitability(self, verified_metadata):
         """Test whitespace handling in exploitability."""
         finding = MockFinding(
             severity="high", exploitability="  exploitable  ",
-            metadata={"dataflow_backed": True},
+            metadata=verified_metadata,
         )
         result = apply_exploitability_override(finding)
 
         assert result.final_status == FinalStatus.EXPLOITABLE
 
-    def test_metadata_exploitability(self):
+    def test_metadata_exploitability(self, verified_metadata):
         """Test getting exploitability from metadata."""
         finding = MockFinding(severity="high")
-        finding.metadata = {"exploitability": "exploitable", "dataflow_backed": True}
+        finding.metadata = {**verified_metadata, "exploitability": "exploitable"}
 
         result = apply_exploitability_override(finding)
 

@@ -31,6 +31,9 @@ from src.layers.l3_analysis.verification.models import (
 )
 from src.layers.l3_analysis.llm.client import LLMClient
 from src.layers.l3_analysis.models import Finding
+from src.layers.l3_analysis.evidence_policy import (
+    EVIDENCE_SCHEMA_VERSION, has_confirming_evidence, has_exclusion_evidence,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -219,6 +222,21 @@ class AdversarialService:
         elif verdict_obj and hasattr(verdict_obj, 'value'):
             verdict_data = {"verdict": verdict_obj.value}
 
+        # Debate is a model assessment, not a trusted execution/flow verifier.
+        # Preserve the proposed verdict separately for audit and gate the
+        # effective status before API/database consumers see it.
+        model_assessment = dict(verdict_data) if verdict_data else None
+        blocked = (
+            status == AdversarialStatus.CONFIRMED and not has_confirming_evidence(finding, source_path)
+        ) or (
+            status == AdversarialStatus.REJECTED and not has_exclusion_evidence(finding)
+        )
+        if blocked:
+            status = AdversarialStatus.UNCERTAIN
+            if verdict_data is not None:
+                verdict_data["verdict"] = "needs_review"
+                verdict_data["evidence_gate_reason"] = "Model judgement lacks qualified confirming/excluding evidence"
+
         # Serialize full debate rounds from VerificationResult
         full_rounds = []
         debate_rounds = result.get("debate_rounds", [])
@@ -254,6 +272,16 @@ class AdversarialService:
                 round_data["continue_reason"] = dr.continue_reason
             full_rounds.append(round_data)
 
+        if self.progress_callback:
+            try:
+                self.progress_callback("finding_verified", {
+                    "finding_id": finding_id,
+                    "status": status.value,
+                    "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+                })
+            except Exception:
+                logger.warning("Finding completion callback failed", exc_info=True)
+
         return {
             "finding_id": finding_id,
             "status": status.value,
@@ -261,6 +289,8 @@ class AdversarialService:
             "rounds": full_rounds if full_rounds else [r.to_dict() for r in rounds],
             "rounds_count": len(full_rounds) if full_rounds else len(rounds),
             "verdict": verdict_data,
+            "model_assessment": model_assessment,
+            "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
             "reasoning": result.get("reasoning", ""),
             "timeout": timeout_occurred,
             "duration_seconds": result.get("duration_seconds", 0),
@@ -483,15 +513,7 @@ class AdversarialService:
         # Build result from VerificationResult
         final_verdict = getattr(result_obj, 'verdict', None)
 
-        # Notify progress callback that this finding is done
-        if self.progress_callback:
-            try:
-                self.progress_callback("finding_verified", {
-                    "finding_id": finding.id or "unknown",
-                    "status": str(getattr(final_verdict, 'verdict', 'unknown')),
-                })
-            except Exception:
-                pass
+        # The outer verify_finding emits completion AFTER evidence gating.
 
         return {
             "verdict": final_verdict,

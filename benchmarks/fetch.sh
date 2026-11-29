@@ -75,4 +75,29 @@ if [ ! -d third_party/findsecbugs ]; then
     log "findsecbugs ok ($(du -sh third_party/findsecbugs | cut -f1))"
 else log "findsecbugs 已存在，跳过"; fi
 
+# ---------------------------------------------------------------- 6. ReposVul（仓库级真实 CVE，NDJSON 分卷）
+# 来源：Eshe0922/ReposVul（ICSE'24）Google Drive 分发；内容是 NDJSON（扩展名 .zip 也是）。
+# 默认只拉 DeepVuln 对口的 java/python 两卷（C/C++ 卷见 README 链接自行下载）。
+REPOSVUL_DIR=third_party/reposvul
+REPOSVUL_JAVA_ID=18pkURdURNzQItFy2DdA0b7lNhfGCnEdZ
+REPOSVUL_PYTHON_ID=1-KOYI9h5G-UDB1UCBpitPq-6OWCy6YRa
+fetch_reposvul() { # fetch_reposvul <gdrive_id> <out>
+    local id="$1" out="$2"
+    if command -v gdown >/dev/null 2>&1; then
+        log "GET ReposVul $out (Google Drive)"
+        gdown -q "https://drive.google.com/uc?id=$id" -O "$REPOSVUL_DIR/$out" && return 0
+    fi
+    echo "[fetch] 需要手动下载 $out（无 gdown）：https://drive.google.com/file/d/$id/view" >&2
+    echo "[fetch]   下载后放入 $REPOSVUL_DIR/$out 后重跑本脚本" >&2
+    return 1
+}
+if [ ! -f "$REPOSVUL_DIR/reposvul-java.ndjson" ] && [ ! -f "$REPOSVUL_DIR/reposvul-java.zip" ]; then
+    mkdir -p "$REPOSVUL_DIR"
+    fetch_reposvul "$REPOSVUL_JAVA_ID" reposvul-java.ndjson || true
+else log "reposvul-java 已存在，跳过"; fi
+if [ ! -f "$REPOSVUL_DIR/reposvul-python.ndjson" ] && [ ! -f "$REPOSVUL_DIR/reposvul-python.zip" ]; then
+    mkdir -p "$REPOSVUL_DIR"
+    fetch_reposvul "$REPOSVUL_PYTHON_ID" reposvul-python.ndjson || true
+else log "reposvul-python 已存在，跳过"; fi
+
 log "完成。third_party 总大小: $(du -sh third_party | cut -f1)"

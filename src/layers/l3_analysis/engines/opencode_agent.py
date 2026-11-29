@@ -72,6 +72,14 @@ SKIP_DIRECTORIES = {
     "migrations", "docs", "tests", "test", "spec",
 }
 
+# Source-like extensions NOT in ANALYZABLE_EXTENSIONS. They are enumerated
+# only so the ledger can record the exclusion explicitly (MERO-21: the .h
+# next to conv_ops_test.py silently vanished from analysis) — "被排除≠已判安全".
+SOURCE_LIKE_EXTS = {
+    ".h", ".hpp", ".hh", ".hxx", ".inl", ".ipp", ".tpp",
+    ".jsp", ".vue", ".svelte", ".mjs", ".cjs", ".ejs", ".erb",
+}
+
 
 # Module-level LRU cache for AST context extraction, keyed by file path + content hash.
 _ast_cache_logger = logging.getLogger(__name__)
@@ -116,12 +124,18 @@ def _extract_ast_context_cached(file_path_str: str, content_hash: str) -> str | 
 class _SweepTask:
     """Duck-typed task for unassigned-sweep chunks (agent-session compatible)."""
 
-    def __init__(self, files: list[str]) -> None:
-        self.task_id = "unassigned-sweep"
+    def __init__(
+        self,
+        files: list[str],
+        chunk_plans: dict[str, list[dict]] | None = None,
+        task_id: str = "unassigned-sweep",
+    ) -> None:
+        self.task_id = task_id
         self.name = "unassigned-sweep"
         self.module_dir = "."
         self.files = files
         self.vulnerability_focus: list[str] = []
+        self.chunk_plans = chunk_plans or {}
 
     def describe(self) -> str:
         return f"Unassigned sweep over {len(self.files)} leftover file(s)"
@@ -151,11 +165,13 @@ class OpenCodeAgent(BaseEngine):
         llm_client: LLMClient | None = None,
         provider: str = "openai",
         model: str | None = None,
-        max_file_size: int = 100000,  # 100KB max per file
+        max_file_size: int = 100000,  # chunk-planning threshold (was: hard exclusion)
         max_files: int = 50,
         max_concurrent: int | None = None,  # P5-05: None = use global config
         timeout: int = 600,
         cpg_path_provider: Any | None = None,  # P9-01: Optional CPG path provider
+        max_chunked_file_size: int = 2_000_000,  # hard ceiling for chunked analysis
+        event_emitter: Any | None = None,  # process-ledger event callback
         **llm_options,
     ):
         """
@@ -165,16 +181,23 @@ class OpenCodeAgent(BaseEngine):
             llm_client: Pre-configured LLM client. If None, creates one from env.
             provider: LLM provider ("openai", "azure", "ollama").
             model: Model name. Uses provider default if not specified.
-            max_file_size: Maximum file size to analyze (bytes).
+            max_file_size: Files above this size are analyzed via function/class
+                chunk plans instead of being excluded (MERO-22 阶段 1).
             max_files: Maximum number of files to analyze.
             max_concurrent: Maximum concurrent LLM requests. None = use global config.
             timeout: Total scan timeout in seconds.
+            max_chunked_file_size: Hard ceiling — files above it are excluded
+                outright and recorded as coverage gaps.
+            event_emitter: Optional sync callable ``(event_type, data)`` used to
+                persist process-ledger events (scan_events via the orchestrator).
             **llm_options: Additional LLM client options.
         """
         super().__init__(timeout=timeout)
 
         self.max_file_size = max_file_size
         self.max_files = max_files
+        self.max_chunked_file_size = max_chunked_file_size
+        self._event_emitter = event_emitter
 
         # P9-01: Optional CPG path provider for attack path analysis
         self.cpg_provider = cpg_path_provider
@@ -195,6 +218,85 @@ class OpenCodeAgent(BaseEngine):
         self._total_tokens = 0
         self._files_failed = 0
         self._files_processed = 0
+
+        # Per-scan process ledger (MERO-22 阶段 1). Reset in scan().
+        self._ledger: dict[str, Any] = self._new_ledger()
+
+    # ------------------------------------------------------------------
+    # MERO-22 stage 1: process ledger
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _new_ledger() -> dict[str, Any]:
+        """Fresh per-scan ledger: discovery/filter events, sessions,
+        single-round analyses, parse failures, invalid candidates."""
+        return {
+            "contract_version": "process-ledger-v1",
+            "discovery": {"queued": [], "filtered": [], "chunked": []},
+            "sessions": [],
+            "single_round": [],
+            "parse_failures": [],
+            "invalid_candidates": [],
+            "llm_calls": {"total": 0, "failed": 0, "retried": 0, "tokens": 0},
+        }
+
+    def _emit(self, event_type: str, data: dict[str, Any]) -> None:
+        """Fire-and-forget ledger event; never breaks the scan."""
+        cb = self._event_emitter
+        if cb is None:
+            return
+        try:
+            cb(event_type, data)
+        except Exception as e:  # noqa: BLE001 — telemetry must not scan-break
+            self.logger.debug(f"event_emitter({event_type}) failed: {e}")
+
+    def _ledger_raw(self) -> dict[str, Any]:
+        """Ledger summary merged into every raw_output (persisted via
+        engine_execution.per_engine_details.agent)."""
+        discovery = self._ledger["discovery"]
+        filtered_by_reason: dict[str, list[str]] = {}
+        for f in discovery["filtered"]:
+            filtered_by_reason.setdefault(f["reason"], []).append(f["path"])
+        sessions = self._ledger["sessions"]
+        coverage_gaps = []
+        for s in sessions:
+            for path, cov in (s.get("chunk_coverage") or {}).items():
+                if cov.get("uncovered"):
+                    coverage_gaps.append({"file": path, "uncovered_chunks": cov["uncovered"]})
+        return {
+            "process_ledger": {
+                "discovery_totals": {
+                    "queued": len(discovery["queued"]),
+                    "filtered": len(discovery["filtered"]),
+                    "chunked": len(discovery["chunked"]),
+                },
+                "filtered_files": filtered_by_reason,
+                "chunked_files": discovery["chunked"],
+                "llm_calls": dict(self._ledger["llm_calls"]),
+                "sessions": sessions,
+                "single_round": self._ledger["single_round"],
+                "parse_failures": self._ledger["parse_failures"],
+                "invalid_candidates": self._ledger["invalid_candidates"],
+            },
+            "coverage_summary": {
+                # "被排除≠已判安全": every filtered/chunk-gap entry here is an
+                # explicit non-analysis, never a "judged safe" verdict.
+                "files_queued": len(discovery["queued"]),
+                "files_filtered": len(discovery["filtered"]),
+                "files_chunk_planned": len(discovery["chunked"]),
+                "uncovered_chunks": len(coverage_gaps),
+                "coverage_gaps": coverage_gaps[:50],
+            },
+        }
+
+    def _record_llm_call(self, *, tokens: int = 0, failed: bool = False, retried: bool = False) -> None:
+        calls = self._ledger["llm_calls"]
+        calls["total"] += 1
+        calls["tokens"] += tokens
+        if failed:
+            calls["failed"] += 1
+        if retried:
+            calls["retried"] += 1
 
     def _create_llm_client(
         self,
@@ -356,6 +458,10 @@ class OpenCodeAgent(BaseEngine):
         # Get global LLM concurrency manager (shared across all engines)
         self._llm_manager = get_global_concurrency_manager()
 
+        # MERO-22: process-ledger emitter (orchestrator wires it to scan_events)
+        if "event_emitter" in options:
+            self._event_emitter = options.get("event_emitter")
+
         # Create scan result
         result = self.create_scan_result(
             source_path,
@@ -366,6 +472,7 @@ class OpenCodeAgent(BaseEngine):
             # Reset per-scan runtime stats
             self._files_failed = 0
             self._files_processed = 0
+            self._ledger = self._new_ledger()
 
             # P-A1: attack-surface taskified execution when a non-empty plan
             # was supplied (an explicit ``files`` override always wins, since
@@ -432,6 +539,7 @@ class OpenCodeAgent(BaseEngine):
                             str(f.relative_to(source_path)) for f in target_files
                         ],
                         "stopped_early": self.stop_requested,
+                        **self._ledger_raw(),
                     },
                 )
 
@@ -670,6 +778,7 @@ class OpenCodeAgent(BaseEngine):
                     "tasks": task_stats,
                 },
                 "plan_meta": plan.planner_meta,
+                **self._ledger_raw(),
             },
         )
 
@@ -709,6 +818,11 @@ class OpenCodeAgent(BaseEngine):
         the early-stop patience is exhausted (consecutive files with no new
         findings), a cooperative stop is requested, or the engine timeout
         fires.
+
+        MERO-22 stage 1: oversized files enter the queue with a function/class
+        chunk plan (no more silent 100KB exclusion), every session writes a
+        ledger entry (calls/tokens/stop reason/coverage/invalid candidates),
+        and the final raw_output carries the coverage + FN-attribution summary.
         """
         from src.layers.l3_analysis.engines.file_selector import FileSelector, FollowUpQueue
 
@@ -717,13 +831,14 @@ class OpenCodeAgent(BaseEngine):
             entry_files=set(options.get("entry_files") or []),
             logger=self.logger,
         )
-        discovered = self._find_analyzable_files(source_path)
+        discovered, chunk_plans, _discovery = self._discover_files(source_path)
         ranked = selector.build_queue(discovered)
         if not ranked:
             return self.finalize_scan_result(
                 result,
                 success=True,
                 error_message="No analyzable files found.",
+                raw_output={**self._ledger_raw()},
             )
 
         queue = FollowUpQueue()
@@ -741,8 +856,13 @@ class OpenCodeAgent(BaseEngine):
         while queue and not self.stop_requested:
             batch = queue.pop_batch(batch_size)
             batch_rels = [p.relative_to(source_path).as_posix() for p, _ in batch]
+            batch_chunk_plans = {
+                p.relative_to(source_path).as_posix(): plans
+                for p, plans in chunk_plans.items()
+                if p in {b for b, _ in batch}
+            }
             findings, _meta = await self._audit_task_with_agent(
-                task=_SweepTask(files=batch_rels),
+                task=_SweepTask(files=batch_rels, chunk_plans=batch_chunk_plans),
                 source_path=source_path,
                 language=language,
                 context=context,
@@ -767,6 +887,30 @@ class OpenCodeAgent(BaseEngine):
                 )
                 break
 
+        # Files queued but never reached (stop/patience/timeout) are explicit
+        # FN-attribution entries, not silent omissions.
+        not_reached = [
+            p.relative_to(source_path).as_posix()
+            for p in discovered
+            if p not in processed
+        ]
+        if not_reached:
+            self._ledger["discovery"]["filtered"].extend(
+                {"path": rel, "size": None, "reason": "not_reached", "coverage": "gap"}
+                for rel in not_reached
+            )
+        self._emit(
+            "agent_analysis_complete",
+            {
+                "message": (
+                    f"分析完成: {len(analyzed_order)} 个文件已分析, "
+                    f"{len(not_reached)} 个未到达, "
+                    f"{len(all_findings)} 个候选"
+                ),
+                **self._ledger_raw()["coverage_summary"],
+            },
+        )
+
         if severity_filter:
             all_findings = [
                 f for f in all_findings
@@ -790,18 +934,88 @@ class OpenCodeAgent(BaseEngine):
                     p.relative_to(source_path).as_posix() for p in analyzed_order
                 ],
                 "stopped_early": early_stop_reason is not None or self.stop_requested,
-                "early_stop_reason": early_stop_reason,
+                "early_stop_reason": early_stop_reason or (
+                    "cooperative_stop" if self.stop_requested else None
+                ),
                 "queue_remaining": len(queue),
+                "fn_attribution": self._fn_attribution(
+                    source_path, discovered, processed, chunk_plans
+                ),
+                **self._ledger_raw(),
             },
         )
+
+    def _fn_attribution(
+        self,
+        source_path: Path,
+        discovered: list[Path],
+        processed: set[Path],
+        chunk_plans: dict[Path, list[dict]],
+    ) -> dict[str, list[str]]:
+        """Per-file FN-attribution classes for the whole scan (MERO-22 阶段 1).
+
+        Engine-side classes only (file scope / candidate production / output
+        validity). Judgment- and debate-rejection attribution rides the
+        existing verification/adjudication events in scan_orchestrator;
+        scoring mismatch is benchmark-side (scoring-v2.0).
+        """
+        classes: dict[str, list[str]] = {
+            "analyzed_full": [],
+            "analyzed_chunked": [],
+            "filtered": [],
+            "not_reached": [],
+            "session_zero_yield": [],
+            "invalid_output": [],
+        }
+        chunked_rels = {
+            p.relative_to(source_path).as_posix() for p in chunk_plans
+        }
+        for p in discovered:
+            rel = p.relative_to(source_path).as_posix()
+            if p not in processed:
+                classes["not_reached"].append(rel)
+            elif rel in chunked_rels:
+                classes["analyzed_chunked"].append(rel)
+            else:
+                classes["analyzed_full"].append(rel)
+        for f in self._ledger["discovery"]["filtered"]:
+            classes["filtered"].append(
+                f"{f['path']} ({f['reason']})"
+            )
+        for s in self._ledger["sessions"]:
+            if not s.get("findings") and not s.get("invalid_candidates"):
+                classes["session_zero_yield"].append(
+                    f"{s.get('task_id')}: files={s.get('files')}, "
+                    f"stop={s.get('stop_reason')}, tokens={s.get('tokens')}"
+                )
+            elif s.get("invalid_candidates"):
+                classes["invalid_output"].append(
+                    f"{s.get('task_id')}: {len(s['invalid_candidates'])} invalid"
+                )
+        for entry in self._ledger["invalid_candidates"]:
+            classes["invalid_output"].append(
+                f"{entry.get('file') or entry.get('task_id')}: "
+                f"missing={','.join(entry.get('missing_fields') or [])}"
+            )
+        return {k: v[:100] for k, v in classes.items()}
 
     def _convert_agent_session_result(
         self,
         session_result: Any,
         source_path: Path,
         fallback_file: str,
+        task_id: str = "unknown",
     ) -> list[Finding]:
-        """Convert an AgentSessionResult's raw dicts into Finding objects."""
+        """Convert an AgentSessionResult's raw dicts into Finding objects.
+
+        MERO-22 stage 1: items failing the candidate contract are NOT
+        converted (no more generic placeholder Findings) — they are recorded
+        verbatim in the process ledger for FN attribution.
+        """
+        from src.layers.l3_analysis.engines.candidate_contract import (
+            is_generic_title,
+            validate_candidate,
+        )
 
         def _normalize_rel(item_file: Any) -> str:
             file_rel = str(item_file or fallback_file).replace("\\", "/")
@@ -816,9 +1030,36 @@ class OpenCodeAgent(BaseEngine):
 
         findings: list[Finding] = []
         for item in session_result.findings:
+            # Content-fallback answers use the single-file JSON schema, where
+            # "file" is implicit (the audited file); inherit it the same way
+            # the historical path did so the contract gate can check location
+            # essentials without rejecting schema-conform answers.
+            if not item.get("file"):
+                item = {**item, "file": fallback_file}
+            # Session-side contract check should have filtered these; the
+            # same gate here protects the direct-conversion path (tests,
+            # checkpoint-restored payloads).
+            valid, missing, evidence_gaps = validate_candidate(item, strict=False)
+            if not valid:
+                self._ledger["invalid_candidates"].append(
+                    {
+                        "task_id": task_id,
+                        "kind": "finding",
+                        "missing_fields": missing,
+                        "file": str(item.get("file") or ""),
+                        "raw": item,
+                    }
+                )
+                self.logger.info(
+                    f"Dropping contract-invalid finding candidate "
+                    f"(missing={','.join(missing)}): "
+                    f"{str(item.get('title'))[:60]}"
+                )
+                continue
             file_rel = _normalize_rel(item.get("file"))
             finding = self._convert_to_finding(
-                item=item, file_path=file_rel, source_path=source_path
+                item=item, file_path=file_rel, source_path=source_path,
+                evidence_gaps=evidence_gaps,
             )
             if finding:
                 if session_result.summary:
@@ -829,13 +1070,52 @@ class OpenCodeAgent(BaseEngine):
                     )
                 findings.append(finding)
         for item in session_result.suspicious_code:
+            if not item.get("file") and ":" not in str(item.get("location") or ""):
+                # No file field and a bare-line location: inherit the audited
+                # file. A "path.py:line" location keeps its own resolution
+                # path inside _convert_suspicious_to_finding.
+                item = {**item, "file": fallback_file}
             # Audit 2026-09-08 fix: every suspicious item used to be located
             # at fallback_file (task.files[0]); an item found in file B was
             # recorded under file A. File resolution now happens inside
             # _convert_suspicious_to_finding (item["file"] > location file
             # part > fallback).
+            # MERO-22 stage 1: strict contract — a suspicious item without a
+            # mechanism/location/citation becomes a ledger record, never a
+            # placeholder Finding (CVE-2021-20180 / CVE-2019-11780 class).
+            valid, missing, evidence_gaps = validate_candidate(item, strict=True)
+            if not valid:
+                self._ledger["invalid_candidates"].append(
+                    {
+                        "task_id": task_id,
+                        "kind": "suspicious_code",
+                        "missing_fields": missing,
+                        "file": str(item.get("file") or ""),
+                        "raw": item,
+                    }
+                )
+                self.logger.info(
+                    f"Dropping contract-invalid suspicious candidate "
+                    f"(missing={','.join(missing)})"
+                )
+                continue
+            if is_generic_title(item.get("why_suspicious")):
+                # why_suspicious IS the mechanism description for suspicious
+                # items; a placeholder there would recreate the generic
+                # output under a new name.
+                self._ledger["invalid_candidates"].append(
+                    {
+                        "task_id": task_id,
+                        "kind": "suspicious_code",
+                        "missing_fields": ["why_suspicious"],
+                        "file": str(item.get("file") or ""),
+                        "raw": item,
+                    }
+                )
+                continue
             finding = self._convert_suspicious_to_finding(
-                item=item, file_path=fallback_file, source_path=source_path
+                item=item, file_path=fallback_file, source_path=source_path,
+                evidence_gaps=evidence_gaps,
             )
             if finding:
                 findings.append(finding)
@@ -859,12 +1139,18 @@ class OpenCodeAgent(BaseEngine):
         single-round per-file audit when the session errors out or exits on
         a budget cap with zero yield — a submitted empty result is a valid
         "no vulnerabilities" verdict and is trusted as-is.
+
+        MERO-22 stage 1: chunk plans ride the brief; per-session call/tool
+        logs, file coverage, stop reason and invalid candidates land in the
+        process ledger and a ``agent_session_ledger`` event.
         """
         from src.layers.l3_analysis.engines.agent_session import (
             AgentSession,
             build_task_brief,
         )
+        from src.layers.l3_analysis.engines.file_chunks import merge_coverage
 
+        chunk_plans: dict[str, list[dict]] = dict(getattr(task, "chunk_plans", {}) or {})
         focus = list(task.vulnerability_focus or []) or None
         brief = build_task_brief(
             task_name=task.name,
@@ -873,6 +1159,7 @@ class OpenCodeAgent(BaseEngine):
             vulnerability_focus=focus,
             language=language,
             framework=(context or {}).get("framework"),
+            chunk_plans=chunk_plans or None,
         )
         session = AgentSession(
             source_path=source_path,
@@ -899,7 +1186,90 @@ class OpenCodeAgent(BaseEngine):
             findings = self._convert_agent_session_result(
                 sr, source_path,
                 fallback_file=task.files[0] if task.files else ".",
+                task_id=str(task.task_id),
             )
+
+            # Chunk coverage: planned chunks vs actually-read ranges.
+            chunk_coverage: dict[str, dict] = {}
+            for rel, chunks in chunk_plans.items():
+                ranges = [
+                    (s, e)
+                    for s, e in (sr.file_coverage.get(rel, {}).get("ranges") or [])
+                ]
+                covered, uncovered = merge_coverage(chunks, ranges)
+                chunk_coverage[rel] = {
+                    "chunks_total": len(chunks),
+                    "covered": covered,
+                    "uncovered": uncovered,
+                }
+
+            ledger_entry = {
+                "task_id": str(task.task_id),
+                "files": list(task.files),
+                "chunk_planned": {k: len(v) for k, v in chunk_plans.items()},
+                "chunk_coverage": chunk_coverage,
+                "steps": sr.steps,
+                "tokens": sr.tokens,
+                "llm_calls": len(sr.call_log),
+                "llm_retries": sum(1 for c in sr.call_log if c.get("retried")),
+                "call_log": [
+                    {k: v for k, v in c.items() if k != "attempts"}
+                    for c in sr.call_log
+                ],
+                "tool_log": sr.tool_log[:60],
+                "tool_calls": sr.tool_calls,
+                "tool_stats": dict(sr.tool_stats),
+                "read_ranges": {
+                    path: cov["ranges"][:20]
+                    for path, cov in sr.file_coverage.items()
+                },
+                "file_coverage_lines": {
+                    path: cov["lines_read"] for path, cov in sr.file_coverage.items()
+                },
+                "stop_reason": sr.stop_reason,
+                "findings": len(findings),
+                "invalid_candidates": [
+                    {
+                        "kind": c["kind"],
+                        "missing_fields": c["missing_fields"],
+                        "file": str(c["raw"].get("file") or c["raw"].get("location") or ""),
+                    }
+                    for c in sr.invalid_candidates
+                ],
+                "reask_used": sr.reask_used,
+            }
+            self._ledger["sessions"].append(ledger_entry)
+            if sr.invalid_candidates:
+                for c in sr.invalid_candidates:
+                    self._ledger["invalid_candidates"].append(
+                        {
+                            "task_id": str(task.task_id),
+                            "kind": c["kind"],
+                            "missing_fields": c["missing_fields"],
+                            "file": str(
+                                c["raw"].get("file") or c["raw"].get("location") or ""
+                            ),
+                            "raw": c["raw"],
+                        }
+                    )
+            # Session-level token ledger: per-call itemization lives in
+            # sr.call_log (persisted below); failures/retries counted here.
+            calls = self._ledger["llm_calls"]
+            calls["total"] += len(sr.call_log)
+            calls["tokens"] += sr.tokens
+            calls["retried"] += sum(1 for c in sr.call_log if c.get("retried"))
+            self._emit(
+                "agent_session_ledger",
+                {
+                    "message": (
+                        f"Session {task.task_id}: stop={sr.stop_reason} "
+                        f"steps={sr.steps} tokens={sr.tokens} "
+                        f"findings={len(findings)} invalid={len(sr.invalid_candidates)}"
+                    ),
+                    "ledger": ledger_entry,
+                },
+            )
+
             budget_capped = sr.stop_reason in ("step_cap", "token_cap")
             if budget_capped and not findings and fallback_files:
                 self.logger.warning(
@@ -916,11 +1286,28 @@ class OpenCodeAgent(BaseEngine):
                 meta["degraded_to_single_round"] = True
             self._total_tokens += sr.tokens
             self._files_processed += len(task.files)
+            meta["session_ledger"] = ledger_entry
             return findings, meta
         except Exception as e:  # noqa: BLE001 — degrade rather than fail the task
             self.logger.warning(
                 f"AgentSession for {task.task_id} failed ({type(e).__name__}: {e}) "
                 f"— degrading to single-round audit"
+            )
+            self._ledger["sessions"].append(
+                {
+                    "task_id": str(task.task_id),
+                    "files": list(task.files),
+                    "stop_reason": "session_error",
+                    "session_error": f"{type(e).__name__}: {e}",
+                    "findings": 0,
+                }
+            )
+            self._emit(
+                "agent_session_ledger",
+                {
+                    "message": f"Session {task.task_id} failed: {e}",
+                    "ledger": {"task_id": str(task.task_id), "stop_reason": "session_error"},
+                },
             )
             findings = await self._analyze_files(
                 files=fallback_files,
@@ -971,27 +1358,134 @@ class OpenCodeAgent(BaseEngine):
         return max(extensions, key=extensions.get)
 
     def _find_analyzable_files(self, source_path: Path) -> list[Path]:
-        """Find all analyzable source files in a project."""
-        files = []
+        """Find all analyzable source files in a project (ledger-recording)."""
+        queued, _plans, _discovery = self._discover_files(source_path)
+        return queued
 
-        for ext in ANALYZABLE_EXTENSIONS:
-            for file_path in source_path.rglob(f"*{ext}"):
-                # Skip excluded directories (only check relative path)
-                if self._should_skip_file(file_path, source_path):
-                    continue
+    def _discover_files(
+        self, source_path: Path
+    ) -> tuple[list[Path], dict[Path, list[dict]], dict[str, Any]]:
+        """Classify every candidate file, replacing the hard 100KB exclusion.
 
-                # Check file size
+        Returns ``(queued, chunk_plans, discovery_record)``:
+
+        - ``queued``: files to analyze. Files above ``max_file_size`` stay in
+          the queue — they get a function/class chunk plan instead of the
+          historical silent exclusion (MERO-21 diagnosed two zero-yield cases
+          on exactly this path).
+        - ``chunk_plans``: path -> chunks for the oversized files.
+        - ``discovery_record``: per-file events for the process ledger; every
+          exclusion carries its reason and counts as an explicit coverage gap
+          ("被排除≠已判安全").
+        """
+        from src.layers.l3_analysis.engines.file_chunks import plan_file_chunks
+
+        queued: list[Path] = []
+        chunk_plans: dict[Path, list[dict]] = {}
+        discovery: dict[str, Any] = {
+            "queued": [],
+            "filtered": [],
+            "chunked": [],
+        }
+
+        seen: set[Path] = set()
+        for file_path in sorted(source_path.rglob("*")):
+            if not file_path.is_file():
+                continue
+            suffix = file_path.suffix.lower()
+            if suffix not in ANALYZABLE_EXTENSIONS and suffix not in SOURCE_LIKE_EXTS:
+                continue  # not source-like at all — not a ledger event
+            try:
+                rel = file_path.relative_to(source_path).as_posix()
+            except ValueError:
+                continue
+            if rel in seen:
+                continue
+            seen.add(rel)
+
+            try:
+                size = file_path.stat().st_size
+            except OSError:
+                discovery["filtered"].append(
+                    {"path": rel, "size": None, "reason": "stat_failed", "coverage": "gap"}
+                )
+                continue
+
+            if self._should_skip_file(file_path, source_path):
+                discovery["filtered"].append(
+                    {"path": rel, "size": size, "reason": "skip_directory", "coverage": "gap"}
+                )
+                continue
+
+            if suffix not in ANALYZABLE_EXTENSIONS:
+                discovery["filtered"].append(
+                    {"path": rel, "size": size, "reason": "unsupported_extension",
+                     "coverage": "gap"}
+                )
+                continue
+
+            if size > self.max_chunked_file_size:
+                discovery["filtered"].append(
+                    {"path": rel, "size": size, "reason": "oversize_hard_limit",
+                     "coverage": "gap"}
+                )
+                continue
+
+            if size > self.max_file_size:
+                # Chunk-plan instead of excluding (MERO-22 stage 1).
                 try:
-                    if file_path.stat().st_size > self.max_file_size:
-                        continue
+                    content = file_path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
+                    discovery["filtered"].append(
+                        {"path": rel, "size": size, "reason": "read_failed", "coverage": "gap"}
+                    )
                     continue
+                chunks = plan_file_chunks(content, is_python=(suffix == ".py"))
+                if not chunks:
+                    discovery["filtered"].append(
+                        {"path": rel, "size": size, "reason": "empty_file", "coverage": "gap"}
+                    )
+                    continue
+                chunk_plans[file_path] = chunks
+                queued.append(file_path)
+                discovery["queued"].append(rel)
+                discovery["chunked"].append(
+                    {
+                        "path": rel,
+                        "size": size,
+                        "chunks": len(chunks),
+                        "chunk_lines": [
+                            [c["start_line"], c["end_line"]] for c in chunks
+                        ],
+                    }
+                )
+                continue
 
-                files.append(file_path)
+            queued.append(file_path)
+            discovery["queued"].append(rel)
 
-        # Ordering is the FileSelector's job (risk-ranked); discovery returns
-        # the candidate set only.
-        return files
+        self._ledger["discovery"] = discovery
+        self._emit(
+            "agent_file_discovery",
+            {
+                "message": (
+                    f"文件发现: {len(discovery['queued'])} 个入队, "
+                    f"{len(discovery['filtered'])} 个被过滤(记录原因), "
+                    f"{len(discovery['chunked'])} 个大文件分块"
+                ),
+                "totals": {
+                    "queued": len(discovery["queued"]),
+                    "filtered": len(discovery["filtered"]),
+                    "chunked": len(discovery["chunked"]),
+                },
+                "filtered": discovery["filtered"][:200],
+                "chunked": [
+                    {k: v for k, v in rec.items() if k != "chunk_lines"}
+                    for rec in discovery["chunked"][:50]
+                ],
+            },
+        )
+        return queued, chunk_plans, discovery
 
     async def _analyze_files(
         self,
@@ -1048,7 +1542,13 @@ class OpenCodeAgent(BaseEngine):
         context: dict[str, Any],
         collect_followups: dict[str, list[str]] | None = None,
     ) -> list[Finding]:
-        """Analyze a single file using the LLM."""
+        """Analyze a single file using the LLM.
+
+        MERO-22 stage 1: files above ``max_file_size`` are audited per
+        function/class chunk with globally-numbered lines instead of being
+        fed whole (which either blew small context windows or, before that,
+        got silently excluded at discovery).
+        """
         # Use global LLM concurrency manager (shared across all engines)
         async with self._llm_manager:  # Global concurrency limit
             try:
@@ -1060,126 +1560,33 @@ class OpenCodeAgent(BaseEngine):
                 if len(code.strip()) < 20:
                     return []
 
-                # Build prompts with enhanced context
                 relative_path = str(file_path.relative_to(source_path))
 
-                # Build enhanced context using ContextBuilder
-                from src.layers.l3_analysis.task.context_builder import ContextBuilder
-                context_builder = ContextBuilder()
-
-                # Extract function names from file for per-function call chain analysis
-                func_names = self._extract_function_names(code)
-
-                # Build base enhanced context (file-level, no function filter)
-                enhanced_code = context_builder.build_enhanced_context(
-                    source_path=source_path,
-                    file_path=relative_path,
-                    function_name=None,  # File-level analysis
-                    include_call_chain=False,  # We handle this per-function below
-                    include_dependencies=True,
-                    include_data_flow=False,  # Also requires function_name
-                )
-
-                # Append per-function call chain analysis
-                for fname in func_names:
-                    chain = context_builder.analyze_call_chain(
+                if len(code.encode("utf-8", errors="replace")) > self.max_file_size:
+                    return await self._analyze_chunked_file(
+                        file_path=file_path,
                         source_path=source_path,
-                        file_path=relative_path,
-                        function_name=fname,
+                        language=language,
+                        code=code,
+                        relative_path=relative_path,
+                        vulnerability_focus=vulnerability_focus,
+                        context=context,
                     )
-                    if chain and chain.callers:
-                        enhanced_code += "\n\n" + context_builder._format_call_chain(chain)
 
-                # P8-06: Extract AST context for enhanced AI understanding (LRU cached)
-                ast_context_str = None
-                try:
-                    content_hash = hashlib.sha256(
-                        file_path.read_bytes()
-                    ).hexdigest()[:16]
-                    ast_context_str = _extract_ast_context_cached(
-                        str(file_path), content_hash
-                    )
-                except Exception as e:
-                    self.logger.debug(f"AST context cache lookup failed: {e}")
-
-                # P9-01: Extract CPG attack paths (optional enhancement)
-                cpg_paths = None
-                if self.cpg_provider:
-                    try:
-                        # Get attack paths from CPG analysis. No sink_pattern
-                        # is passed on purpose (P19): each language provider
-                        # applies its own appropriate sink set — a hard-coded
-                        # Python-only pattern made Go SSRF (http.Client) and
-                        # Java (Runtime.exec) sinks invisible.
-                        cpg_paths = self.cpg_provider.get_attack_paths(
-                            source_path=file_path.parent,
-                        )
-                        if cpg_paths:
-                            self.logger.info(
-                                f"Found {len(cpg_paths)} CPG attack paths for {file_path}"
-                            )
-                    except Exception as e:
-                        # CPG path analysis is optional - log and continue
-                        self.logger.debug(f"CPG path analysis failed: {e}")
-
-                system_prompt, user_prompt = build_audit_prompt(
+                return await self._analyze_full_file(
+                    file_path=file_path,
+                    source_path=source_path,
                     language=language,
-                    code=enhanced_code,
-                    file_path=relative_path,
-                    framework=context.get("framework"),
+                    code=code,
+                    relative_path=relative_path,
                     vulnerability_focus=vulnerability_focus,
                     context=context,
-                    ast_context=ast_context_str,  # P8-06: Add AST context
-                    cpg_paths=cpg_paths,  # P9-01: Add CPG paths
+                    collect_followups=collect_followups,
                 )
-
-                # Call LLM
-                response = await self.llm.complete_with_context(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                )
-
-                # Track token usage
-                self._total_tokens += response.usage.total_tokens
-
-                # Parse response
-                findings = self._parse_llm_response(
-                    response=response.content,
-                    file_path=relative_path,
-                    source_path=source_path,
-                )
-
-                # Collect LLM-requested follow-up files for the iterative loop
-                if collect_followups is not None:
-                    follow_ups = self._parse_follow_ups(response.content)
-                    if follow_ups:
-                        collect_followups[relative_path] = follow_ups
-
-                # P9-01: Attach CPG path information to findings
-                if cpg_paths and findings:
-                    for finding in findings:
-                        # Match finding to most relevant CPG path
-                        matched_path = self._match_finding_to_cpg_path(finding, cpg_paths)
-                        if matched_path:
-                            # Convert AttackPath to dict format for Finding
-                            finding.cpg_path = {
-                                "entry_point": matched_path.entry_point,
-                                "sink": matched_path.sink,
-                                "path": matched_path.path,
-                                "confidence": matched_path.confidence,
-                                "sanitizers": matched_path.sanitizers,
-                                "reaches_sink": matched_path.reaches_sink,
-                            }
-
-                # Calibrate severity based on call chain analysis
-                findings = self._calibrate_severity(
-                    findings, source_path, relative_path
-                )
-
-                return findings
 
             except LLMTruncatedResponseError as e:
                 self._files_failed += 1
+                self._record_llm_call(failed=True)
                 # Response was truncated - log detailed info
                 self.logger.warning(
                     f"LLM response truncated for {file_path}. "
@@ -1191,6 +1598,7 @@ class OpenCodeAgent(BaseEngine):
 
             except LLMEmptyResponseError as e:
                 self._files_failed += 1
+                self._record_llm_call(failed=True)
                 # Empty response - might be temporary
                 self.logger.warning(
                     f"LLM returned empty response for {file_path}. "
@@ -1201,6 +1609,7 @@ class OpenCodeAgent(BaseEngine):
 
             except LLMError as e:
                 self._files_failed += 1
+                self._record_llm_call(failed=True)
                 # Other LLM errors - log with full context
                 self.logger.warning(
                     f"LLM error analyzing {file_path}: {e}. "
@@ -1216,6 +1625,303 @@ class OpenCodeAgent(BaseEngine):
                     f"Unexpected error analyzing {file_path}: {type(e).__name__}: {e}"
                 )
                 return []
+
+    async def _analyze_full_file(
+        self,
+        file_path: Path,
+        source_path: Path,
+        language: str,
+        code: str,
+        relative_path: str,
+        vulnerability_focus: list[str] | None,
+        context: dict[str, Any],
+        collect_followups: dict[str, list[str]] | None = None,
+    ) -> list[Finding]:
+        """Historical whole-file single-round audit (within the size budget)."""
+        # Build enhanced context using ContextBuilder
+        from src.layers.l3_analysis.task.context_builder import ContextBuilder
+        context_builder = ContextBuilder()
+
+        # Extract function names from file for per-function call chain analysis
+        func_names = self._extract_function_names(code)
+
+        # Build base enhanced context (file-level, no function filter)
+        enhanced_code = context_builder.build_enhanced_context(
+            source_path=source_path,
+            file_path=relative_path,
+            function_name=None,  # File-level analysis
+            include_call_chain=False,  # We handle this per-function below
+            include_dependencies=True,
+            include_data_flow=False,  # Also requires function_name
+        )
+
+        # Append per-function call chain analysis
+        for fname in func_names:
+            chain = context_builder.analyze_call_chain(
+                source_path=source_path,
+                file_path=relative_path,
+                function_name=fname,
+            )
+            if chain and chain.callers:
+                enhanced_code += "\n\n" + context_builder._format_call_chain(chain)
+
+        # P8-06: Extract AST context for enhanced AI understanding (LRU cached)
+        ast_context_str = None
+        try:
+            content_hash = hashlib.sha256(
+                file_path.read_bytes()
+            ).hexdigest()[:16]
+            ast_context_str = _extract_ast_context_cached(
+                str(file_path), content_hash
+            )
+        except Exception as e:
+            self.logger.debug(f"AST context cache lookup failed: {e}")
+
+        # P9-01: Extract CPG attack paths (optional enhancement)
+        cpg_paths = None
+        if self.cpg_provider:
+            try:
+                # No sink_pattern on purpose (P19): each language provider
+                # applies its own appropriate sink set.
+                cpg_paths = self.cpg_provider.get_attack_paths(
+                    source_path=file_path.parent,
+                )
+                if cpg_paths:
+                    self.logger.info(
+                        f"Found {len(cpg_paths)} CPG attack paths for {file_path}"
+                    )
+            except Exception as e:
+                # CPG path analysis is optional - log and continue
+                self.logger.debug(f"CPG path analysis failed: {e}")
+
+        system_prompt, user_prompt = build_audit_prompt(
+            language=language,
+            code=enhanced_code,
+            file_path=relative_path,
+            framework=context.get("framework"),
+            vulnerability_focus=vulnerability_focus,
+            context=context,
+            ast_context=ast_context_str,  # P8-06: Add AST context
+            cpg_paths=cpg_paths,  # P9-01: Add CPG paths
+        )
+
+        # Call LLM
+        response = await self.llm.complete_with_context(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+
+        # Track token usage
+        self._total_tokens += response.usage.total_tokens
+        self._record_llm_call(tokens=response.usage.total_tokens)
+
+        # Parse response (one contract re-ask on unparseable output)
+        findings = self._parse_llm_response(
+            response=response.content,
+            file_path=relative_path,
+            source_path=source_path,
+        )
+        if not findings and not self._response_is_valid_json(response.content):
+            findings = await self._reask_valid_json(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                raw_response=response.content,
+                file_path=relative_path,
+                source_path=source_path,
+            )
+
+        # Collect LLM-requested follow-up files for the iterative loop
+        if collect_followups is not None:
+            follow_ups = self._parse_follow_ups(response.content)
+            if follow_ups:
+                collect_followups[relative_path] = follow_ups
+
+        # P9-01: Attach CPG path information to findings
+        if cpg_paths and findings:
+            for finding in findings:
+                # Match finding to most relevant CPG path
+                matched_path = self._match_finding_to_cpg_path(finding, cpg_paths)
+                if matched_path:
+                    # Convert AttackPath to dict format for Finding
+                    finding.cpg_path = {
+                        "entry_point": matched_path.entry_point,
+                        "sink": matched_path.sink,
+                        "path": matched_path.path,
+                        "confidence": matched_path.confidence,
+                        "sanitizers": matched_path.sanitizers,
+                        "reaches_sink": matched_path.reaches_sink,
+                    }
+
+        # Calibrate severity based on call chain analysis
+        findings = self._calibrate_severity(
+            findings, source_path, relative_path
+        )
+
+        return findings
+
+    async def _analyze_chunked_file(
+        self,
+        file_path: Path,
+        source_path: Path,
+        language: str,
+        code: str,
+        relative_path: str,
+        vulnerability_focus: list[str] | None,
+        context: dict[str, Any],
+    ) -> list[Finding]:
+        """Chunked audit for files above ``max_file_size`` (MERO-22 阶段 1).
+
+        Each chunk gets its own LLM call with globally-numbered lines; every
+        chunk attempt (including failures) is a ledger record, so partial
+        coverage is visible instead of silent. "未读≠已判安全".
+        """
+        from src.layers.l3_analysis.engines.file_chunks import plan_file_chunks
+
+        chunks = plan_file_chunks(code, is_python=(file_path.suffix == ".py"))
+        self.logger.info(
+            f"Chunked audit for {relative_path}: {len(chunks)} chunk(s) "
+            f"({len(code)} B > {self.max_file_size} B budget)"
+        )
+
+        all_findings: list[Finding] = []
+        lines = code.split("\n")
+        for chunk in chunks:
+            record: dict[str, Any] = {
+                "file": relative_path,
+                "chunk_id": chunk["chunk_id"],
+                "start_line": chunk["start_line"],
+                "end_line": chunk["end_line"],
+            }
+            if self.stop_requested:
+                record["error"] = "stopped_before_chunk"
+                self._ledger["single_round"].append(record)
+                break
+            body = "\n".join(
+                f"{i:>6} | {ln}"
+                for i, ln in zip(
+                    range(chunk["start_line"], chunk["end_line"] + 1),
+                    lines[chunk["start_line"] - 1:chunk["end_line"]],
+                )
+            )
+            chunk_code = (
+                f"[NOTE: 以下为文件 {relative_path} 的全局行 "
+                f"{chunk['start_line']}-{chunk['end_line']}（带行号）。"
+                f"报告 line 时必须使用这些全局行号]\n{body}"
+            )
+            system_prompt, user_prompt = build_audit_prompt(
+                language=language,
+                code=chunk_code,
+                file_path=relative_path,
+                framework=context.get("framework"),
+                vulnerability_focus=vulnerability_focus,
+                context=context,
+                ast_context=None,
+                cpg_paths=None,
+            )
+            try:
+                response = await self.llm.complete_with_context(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                )
+            except LLMError as e:
+                record["error"] = str(e)[:200]
+                self._ledger["single_round"].append(record)
+                self._record_llm_call(failed=True)
+                continue
+            self._total_tokens += response.usage.total_tokens
+            self._record_llm_call(tokens=response.usage.total_tokens)
+
+            chunk_findings = self._parse_llm_response(
+                response=response.content,
+                file_path=relative_path,
+                source_path=source_path,
+            )
+            if not chunk_findings and not self._response_is_valid_json(
+                response.content
+            ):
+                chunk_findings = await self._reask_valid_json(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    raw_response=response.content,
+                    file_path=relative_path,
+                    source_path=source_path,
+                )
+            for f in chunk_findings:
+                f.metadata.setdefault("chunk_id", chunk["chunk_id"])
+                f.metadata.setdefault(
+                    "chunk_range", [chunk["start_line"], chunk["end_line"]]
+                )
+            record["findings"] = len(chunk_findings)
+            self._ledger["single_round"].append(record)
+            all_findings.extend(chunk_findings)
+        return all_findings
+
+    async def _reask_valid_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        raw_response: str,
+        file_path: str,
+        source_path: Path,
+    ) -> list[Finding]:
+        """One contract re-ask after an unparseable response (MERO-22 阶段 1).
+
+        "解析失败保留原输出、可补问一次": the malformed output is kept in the
+        ledger verbatim, then the model gets exactly one retry demanding the
+        JSON schema.
+        """
+        failure_record: dict[str, Any] = {
+            "file": file_path,
+            "raw_response_preview": raw_response[:2000],
+            "reask": True,
+        }
+        self._ledger["parse_failures"].append(failure_record)
+        self._emit(
+            "agent_parse_failure",
+            {
+                "message": f"响应 JSON 解析失败，已保留原输出并补问一次: {file_path}",
+                "file": file_path,
+                "raw_preview": raw_response[:500],
+            },
+        )
+        retry_instruction = (
+            "你上一次的输出不是合法 JSON。请重新输出，且只输出一个 JSON 对象，"
+            '包含 "findings" 数组（无漏洞时为空数组）与可选的 "suspicious_code" '
+            "数组。不要输出任何 JSON 以外的文字。"
+        )
+        try:
+            response = await self.llm.complete_with_context(
+                system_prompt=system_prompt,
+                user_prompt=f"{user_prompt}\n\n{retry_instruction}",
+            )
+        except LLMError as e:
+            failure_record["reask_error"] = str(e)[:200]
+            self._record_llm_call(failed=True)
+            return []
+        self._total_tokens += response.usage.total_tokens
+        self._record_llm_call(tokens=response.usage.total_tokens)
+        if not self._response_is_valid_json(response.content):
+            failure_record["reask_failed"] = True
+            failure_record["reask_raw_preview"] = response.content[:2000]
+            return []
+        findings = self._parse_llm_response(
+            response=response.content,
+            file_path=file_path,
+            source_path=source_path,
+        )
+        if findings:
+            failure_record["reask_recovered"] = len(findings)
+        return findings
+
+    @staticmethod
+    def _response_is_valid_json(response: str) -> bool:
+        from src.core.utils import robust_json_loads
+
+        try:
+            data = robust_json_loads(response)
+        except Exception:  # noqa: BLE001 — validity probe only
+            return False
+        return isinstance(data, dict)
 
     @staticmethod
     def _extract_function_names(code: str) -> list[str]:
@@ -1417,12 +2123,21 @@ class OpenCodeAgent(BaseEngine):
         item: dict[str, Any],
         file_path: str,
         source_path: Path,
+        evidence_gaps: list[str] | None = None,
     ) -> Finding | None:
         """Convert a suspicious_code item to a Finding object.
 
-        Suspicious code findings have lower confidence and are marked
-        for manual review.
+        MERO-22 stage 1 contract: the title must carry the actual mechanism
+        (potential_vulnerability + why_suspicious) — the historical default
+        "Suspicious code pattern detected" produced unmatchable generic
+        placeholders and is gone. CWE is filled from the structured type map
+        when recognizable.
         """
+        from src.layers.l3_analysis.engines.candidate_contract import (
+            cwe_for_type,
+            normalize_cwe,
+        )
+
         try:
             # Line comes from the location string ("file.py:45" or "45").
             location_str = str(item.get("location") or "")
@@ -1430,11 +2145,13 @@ class OpenCodeAgent(BaseEngine):
                 try:
                     line = int(location_str.rsplit(":", 1)[1])
                 except ValueError:
-                    line = 1
+                    line = int(location_str) if location_str.strip().isdigit() else 1
+            elif str(item.get("line") or "").strip().isdigit():
+                line = int(item["line"])
             else:
                 try:
                     line = int(location_str)
-                except ValueError:
+                except (ValueError, TypeError):
                     line = 1
 
             # File precedence (audit 2026-09-08): the item's own "file" field
@@ -1462,12 +2179,20 @@ class OpenCodeAgent(BaseEngine):
                 snippet=item.get("code_snippet"),
             )
 
-            # Map vulnerability type
-            vuln_type = item.get("potential_vulnerability", "suspicious")
-            why_suspicious = item.get("why_suspicious", "Suspicious code pattern detected")
+            # Map vulnerability type (mechanism is mandatory by contract —
+            # callers reject generic items before this point).
+            vuln_type = str(
+                item.get("potential_vulnerability")
+                or item.get("type")
+                or item.get("vuln_type")
+                or "suspicious"
+            )
+            why_suspicious = str(
+                item.get("why_suspicious") or item.get("description") or ""
+            ).strip() or f"{vuln_type} suspicious pattern"
 
-            # Build title - prefix with [Suspicious] to indicate needs review
-            title = f"[Suspicious] {why_suspicious[:80]}"
+            # Specific title: mechanism first, then the concrete suspicion.
+            title = f"[Suspicious] {vuln_type}: {why_suspicious[:70]}"
 
             # Build finding with LOW severity for suspicious code
             finding = Finding(
@@ -1481,12 +2206,14 @@ class OpenCodeAgent(BaseEngine):
                 fix_suggestion=item.get("recommended_action"),
                 location=location,
                 source="agent",
-                cwe=None,
+                cwe=normalize_cwe(item.get("cwe")) or cwe_for_type(vuln_type),
                 owasp=None,
                 metadata={
                     "is_suspicious": True,
                     "potential_vulnerability": vuln_type,
                     "recommended_action": item.get("recommended_action"),
+                    "candidate_contract": "candidate-v2",
+                    "evidence_missing": evidence_gaps or [],
                 },
             )
 
@@ -1501,11 +2228,17 @@ class OpenCodeAgent(BaseEngine):
         item: dict[str, Any],
         file_path: str,
         source_path: Path,
+        evidence_gaps: list[str] | None = None,
     ) -> Finding | None:
         """Convert a parsed finding dict to a Finding object."""
+        from src.layers.l3_analysis.engines.candidate_contract import (
+            cwe_for_type,
+            normalize_cwe,
+        )
+
         try:
             # Extract severity
-            severity_str = item.get("severity", "medium").lower()
+            severity_str = str(item.get("severity", "medium")).lower()
             severity = SEVERITY_MAP.get(severity_str, SeverityLevel.MEDIUM)
 
             # Extract line numbers
@@ -1520,14 +2253,15 @@ class OpenCodeAgent(BaseEngine):
                 snippet=item.get("code_snippet"),
             )
 
-            # Map vulnerability type
-            vuln_type = item.get("type", "unknown")
-            cwe = item.get("cwe")
+            # Map vulnerability type — structured mechanism + CWE contract
+            vuln_type = str(item.get("type") or item.get("vuln_type") or "unknown")
+            cwe = normalize_cwe(item.get("cwe")) or cwe_for_type(vuln_type)
             owasp = item.get("owasp")
 
-            # Build title
-            title = item.get("title", "Security Issue")
-            description = item.get("description", "")
+            # Build title (contract rejects generic placeholders upstream;
+            # no "Security Issue" default anymore).
+            title = str(item.get("title") or vuln_type).strip()
+            description = str(item.get("description") or "")
 
             # Build finding
             finding = Finding(
@@ -1550,6 +2284,9 @@ class OpenCodeAgent(BaseEngine):
                     "attack_surface": item.get("attack_surface"),
                     "user_controlled": item.get("user_controlled"),
                     "exploitation_conditions": item.get("exploitation_conditions"),
+                    # MERO-22 stage 1 candidate contract
+                    "candidate_contract": "candidate-v2",
+                    "evidence_missing": evidence_gaps or [],
                 },
             )
 

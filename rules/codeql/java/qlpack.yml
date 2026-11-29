@@ -1,0 +1,5 @@
+name: deepvuln/java-custom
+version: 0.0.1
+description: DeepVuln custom Java security queries (compiled against codeql/java-all)
+dependencies:
+  codeql/java-all: ^9.3.4

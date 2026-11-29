@@ -7,6 +7,7 @@ Integrates evidence from multiple dimensions to produce a unified exploitability
 
 from src.core.logger.logger import get_logger
 from src.layers.l3_analysis.call_graph.models import TaintTraceResult
+from src.layers.l3_analysis.evidence_policy import is_validated_flow_evidence
 from src.layers.l3_analysis.models import Finding
 from src.layers.l3_analysis.rounds.round_four import ExploitabilityStatus
 from src.layers.l3_analysis.scoring.models import (
@@ -151,44 +152,38 @@ class MultiDimScorer:
     def _classify_evidence(
         self, dimensions: list[DimensionScore]
     ) -> tuple[int, int]:
-        """Classify each dimension's evidence as confirming or supporting.
+        """Count qualified flows and independent supporting evidence families.
 
-        Phase 18/P6: the gate reads evidence *conclusions*, not just whether
-        a dimension ran (``available``). Returns ``(confirming, supporting)``
-        counts. A dimension contributes to at most one tier (confirming takes
-        precedence); only ``available`` dimensions with real conclusions count.
-
-        - confirming (dataflow-grade): CodeQL reports source AND sink with no
-          sanitizer, or taint tracking marks the candidate exploitable.
-        - supporting (reachability-grade): taint reachable-but-not-exploitable
-          and unsanitized, or call-graph reachability confirms reachable.
-        - attack_surface is a label, never evidence → skipped.
+        Only the canonical adapter policy can qualify a confirming flow. Taint
+        tracking and reachability share a call graph, so together contribute at
+        most one supporting item, regardless of legacy exploitable/sanitized
+        claims. Attack-surface labels never constitute evidence.
         """
-        confirming = 0
-        supporting = 0
+        confirming_ids = set()
+        supporting_families = set()
         for dim in dimensions:
             if not dim.available:
                 continue
             ev = dim.evidence or {}
             if dim.dimension == ScoringDimension.CODEQL.value:
-                if ev.get("has_source") and ev.get("has_sink") and not ev.get(
-                    "has_sanitizer"
+                if is_validated_flow_evidence(ev):
+                    confirming_ids.add(ev["evidence_id"])
+                elif (
+                    ev.get("has_source") is True
+                    and ev.get("has_sink") is True
+                    and not ev.get("has_sanitizer")
                 ):
-                    confirming += 1
+                    # Legacy booleans may prioritize review, never confirm.
+                    supporting_families.add("codeql_unvalidated")
             elif dim.dimension == ScoringDimension.TAINT_TRACKING.value:
-                if ev.get("is_exploitable"):
-                    confirming += 1
-                elif ev.get("is_reachable") and not ev.get("is_sanitized"):
-                    supporting += 1
+                if ev.get("is_reachable") is True:
+                    supporting_families.add("call_graph")
             elif dim.dimension == ScoringDimension.REACHABILITY.value:
-                # Precise mode carries is_reachable; lightweight mode carries
-                # is_entry_point / caller_count. Any of them => reachable.
                 if ev.get("is_reachable") or ev.get("is_entry_point") or (
                     ev.get("caller_count", 0) > 0
                 ):
-                    supporting += 1
-            # attack_surface: label, skipped.
-        return confirming, supporting
+                    supporting_families.add("call_graph")
+        return len(confirming_ids), len(supporting_families)
 
     def _derive_status(
         self,
@@ -196,50 +191,21 @@ class MultiDimScorer:
         confidence: float,
         dimensions: list[DimensionScore] | None = None,
     ) -> tuple[ExploitabilityStatus, int, int]:
-        """Derive exploitability status from score, confidence, and evidence.
+        """Apply the mandatory evidence gate; scores only prioritize review.
 
-        Phase 18/P6 evidence gate: reads each dimension's evidence conclusion
-        (confirming vs supporting), not merely availability. Returns
-        ``(status, confirming_count, supporting_count)``.
-
-        Rules (with ``require_confirming_for_exploitable=True``):
-        - confidence < min_confidence → NEEDS_REVIEW
-        - score >= exploitable_threshold → EXPLOITABLE only with >=1
-          confirming dimension; supporting-only (no confirming) → CONDITIONAL;
-          neither → NEEDS_REVIEW.
-        - score <= not_exploitable_threshold → NOT_EXPLOITABLE
-        - middle ground → CONDITIONAL if any confirming/supporting, else
-          CONDITIONAL/UNLIKELY split by the middle boundary.
-
-        With ``require_confirming_for_exploitable=False`` (legacy escape
-        hatch), any confirming-or-supporting dimension confirms EXPLOITABLE.
+        No score, absent reachability, or suspected sanitizer proves safety.
+        The legacy configuration flag remains readable but cannot disable the
+        confirming-flow requirement. No negative proof is produced here.
         """
         confirming, supporting = self._classify_evidence(dimensions or [])
 
         if confidence < self.config.min_confidence:
             return ExploitabilityStatus.NEEDS_REVIEW, confirming, supporting
 
-        if score >= self.config.exploitable_threshold:
-            if self.config.require_confirming_for_exploitable:
-                if confirming >= 1:
-                    return ExploitabilityStatus.EXPLOITABLE, confirming, supporting
-                if supporting >= 1:
-                    return ExploitabilityStatus.CONDITIONAL, confirming, supporting
-                return ExploitabilityStatus.NEEDS_REVIEW, confirming, supporting
-            # Legacy: any dataflow/reachability evidence confirms.
-            if confirming + supporting >= 1:
-                return ExploitabilityStatus.EXPLOITABLE, confirming, supporting
-            return ExploitabilityStatus.NEEDS_REVIEW, confirming, supporting
-
-        if score <= self.config.not_exploitable_threshold:
-            return ExploitabilityStatus.NOT_EXPLOITABLE, confirming, supporting
-
-        # Middle ground: score between thresholds. The evidence gate governs
-        # only the EXPLOITABLE decision at/above the threshold; here the score
-        # alone splits CONDITIONAL / UNLIKELY at the mid-point.
-        middle_boundary = (
-            self.config.exploitable_threshold + self.config.not_exploitable_threshold
-        ) / 2
-        if score >= middle_boundary:
+        # A verified rule/path establishes the relevant semantics. Missing
+        # heuristic call edges must not cancel that proof via a weighted score.
+        if confirming:
+            return ExploitabilityStatus.EXPLOITABLE, confirming, supporting
+        if confirming or supporting:
             return ExploitabilityStatus.CONDITIONAL, confirming, supporting
-        return ExploitabilityStatus.UNLIKELY, confirming, supporting
+        return ExploitabilityStatus.NEEDS_REVIEW, confirming, supporting

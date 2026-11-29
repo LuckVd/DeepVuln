@@ -40,6 +40,7 @@ from src.layers.l3_analysis.deduplicator import (
     ClusterDeduplicatorConfig,
     DeduplicationResult,
 )
+from src.layers.l3_analysis.evidence_policy import has_confirming_evidence, has_exclusion_evidence
 from src.layers.l3_analysis.reporting import (
     apply_report_status,
 )
@@ -255,7 +256,19 @@ def apply_exploitability_override(finding: Any) -> AdjudicationResult:
 
     # Determine final status based on rules
 
-    # Rule 1: NOT_EXPLOITABLE - unconditional override
+    # Strong negative verdicts require independently verified blocking evidence.
+    if exp_normalized in ["not_exploitable", "not exploitable", "safe"] and not has_exclusion_evidence(finding):
+        result = AdjudicationResult(
+            finding_id=finding_id, final_status=FinalStatus.CONDITIONAL,
+            exploitability=exploitability, severity=severity, override_applied=True,
+            override_reason="Unverified safety claim retained for review; no exclusion evidence",
+        )
+        if hasattr(finding, "final_status"):
+            finding.final_status = FinalStatus.CONDITIONAL
+        if hasattr(finding, "exploitability"):
+            finding.exploitability = "needs_review"
+        return result
+
     if exp_normalized in ["not_exploitable", "not exploitable", "safe"]:
         result = AdjudicationResult(
             finding_id=finding_id,
@@ -301,18 +314,9 @@ def apply_exploitability_override(finding: Any) -> AdjudicationResult:
 
     # Rule 3: EXPLOITABLE - can confirm high severity
     if exp_normalized in ["exploitable", "confirmed"]:
-        # Evidence gate (audit 2026-09-08): the system's core promise is that
-        # EXPLOITABLE requires confirming-level (dataflow) evidence.
-        # ``dataflow_backed`` is written by the Round-4 verifier ONLY when
-        # confirming_evidence_count >= 1 — an LLM self-assessment cannot
-        # fabricate it. When it is absent/False (LLM fallback verdict,
-        # attack-surface-only reasoning), the finding may still be real, but
-        # it must surface as CONDITIONAL for review instead of a confirmed
-        # EXPLOITABLE.
-        metadata = getattr(finding, "metadata", None)
-        dataflow_backed = bool(
-            isinstance(metadata, dict) and metadata.get("dataflow_backed")
-        )
+        # R03: inspect the versioned, matching validator record itself.
+        # Legacy dataflow_backed flags, scores and LLM labels grant no proof.
+        dataflow_backed = has_confirming_evidence(finding)
         if severity in ["high", "critical"] and dataflow_backed:
             result = AdjudicationResult(
                 finding_id=finding_id,
@@ -635,10 +639,12 @@ def get_final_status(finding: Any) -> FinalStatus:
     """
     if hasattr(finding, "final_status") and finding.final_status is not None:
         status = finding.final_status
-        if isinstance(status, FinalStatus):
-            return status
-        # Handle string values
-        return FinalStatus(status)
+        status = FinalStatus(status)
+        if status == FinalStatus.EXPLOITABLE and not has_confirming_evidence(finding):
+            return FinalStatus.CONDITIONAL
+        if status == FinalStatus.NOT_EXPLOITABLE and not has_exclusion_evidence(finding):
+            return FinalStatus.CONDITIONAL
+        return status
 
     # Apply override if not set
     result = apply_exploitability_override(finding)

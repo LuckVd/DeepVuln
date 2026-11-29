@@ -138,8 +138,8 @@ class TestP5_01c_EndToEnd:
         assert graph.node_count > 0, "Should have found some nodes"
         assert graph.entry_point_count > 0, "Should have found entry points"
 
-    def test_taint_trace_exploitable_vulnerability(self, temp_project):
-        """Test taint tracking identifies exploitable vulnerability."""
+    def test_taint_trace_reachability_is_unconfirmed(self, temp_project):
+        """Heuristic reachability remains review evidence, not confirmation."""
         tracker = TaintTracker(config=TaintTrackerConfig(max_path_length=10))
 
         # Build call graph
@@ -162,10 +162,11 @@ class TestP5_01c_EndToEnd:
             source_code_map={"app.py": source_code},
         )
 
-        # Should be exploitable
+        # Reachability is useful, but neither dataflow nor safety is verified.
         assert result.is_reachable is True, "Should be reachable from entry point"
-        assert result.is_sanitized is False, "Should have no sanitizer"
-        assert result.is_exploitable is True, "Should be exploitable"
+        assert result.is_sanitized is False
+        assert result.is_exploitable is False
+        assert result.dataflow_status == "unknown"
         assert result.confidence > 0.5, "Should have reasonable confidence"
 
     def test_taint_trace_sanitized_code(self, temp_project):
@@ -220,9 +221,10 @@ class TestP5_01c_EndToEnd:
             source_code_map={"app.py": source_code},
         )
 
-        # Should be exploitable
+        # Regex/call-graph hints do not verify source-to-sink dataflow.
         assert result.is_reachable is True, "SQLi should be reachable"
-        assert result.is_exploitable is True, "SQLi should be exploitable"
+        assert result.is_exploitable is False
+        assert result.dataflow_status == "unknown"
 
     def test_multi_layer_sanitizer_detection(self, temp_complex_project):
         """Test sanitizer detection across multiple call layers."""

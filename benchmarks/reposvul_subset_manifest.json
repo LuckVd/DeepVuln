@@ -1,0 +1,1548 @@
+{
+  "version": 1,
+  "seed": 42,
+  "sampling": "proportional",
+  "dataset": "ReposVul (ICSE'24, arXiv:2401.13169)",
+  "volumes": [
+    "third_party/reposvul/reposvul-java.ndjson",
+    "third_party/reposvul/reposvul-python.ndjson"
+  ],
+  "languages": [
+    "java",
+    "py",
+    "python"
+  ],
+  "total_pool": 735,
+  "selected": 50,
+  "pairable_count": 44,
+  "funnel": {
+    "records": 2198,
+    "unique_cves": 1938,
+    "with_usable_cwe": 1891,
+    "with_vuln_details": 761,
+    "test_only_gt": 121,
+    "eligible": 735
+  },
+  "strata_dist": {
+    "java/CWE-20": 1,
+    "java/CWE-200": 1,
+    "java/CWE-22": 1,
+    "java/CWE-269": 1,
+    "java/CWE-287": 1,
+    "java/CWE-310": 1,
+    "java/CWE-400": 1,
+    "java/CWE-502": 2,
+    "java/CWE-611": 2,
+    "java/CWE-668": 1,
+    "java/CWE-74": 1,
+    "java/CWE-79": 2,
+    "java/CWE-863": 1,
+    "java/CWE-89": 1,
+    "java/CWE-918": 1,
+    "java/CWE-94": 1,
+    "python/CWE-125": 1,
+    "python/CWE-1333": 1,
+    "python/CWE-190": 1,
+    "python/CWE-20": 3,
+    "python/CWE-200": 2,
+    "python/CWE-203": 1,
+    "python/CWE-22": 1,
+    "python/CWE-264": 1,
+    "python/CWE-269": 1,
+    "python/CWE-287": 1,
+    "python/CWE-352": 1,
+    "python/CWE-400": 1,
+    "python/CWE-444": 1,
+    "python/CWE-476": 1,
+    "python/CWE-502": 1,
+    "python/CWE-532": 1,
+    "python/CWE-59": 1,
+    "python/CWE-601": 1,
+    "python/CWE-617": 2,
+    "python/CWE-77": 1,
+    "python/CWE-770": 1,
+    "python/CWE-78": 1,
+    "python/CWE-79": 3,
+    "python/CWE-89": 1,
+    "python/CWE-94": 1
+  },
+  "cases": [
+    {
+      "cve_id": "CVE-2021-20180",
+      "cwe": "CWE-532",
+      "cwe_num": 532,
+      "cwe_all": [
+        "CWE-532"
+      ],
+      "language": "python",
+      "project": "ansible-collections/community.general",
+      "commit_id": "1d0c5e2ba47724c31a18d7b08b9daf13df8829dc",
+      "commit_date": "2021-01-14T14:27:15Z",
+      "publish_date": "March 16, 2022",
+      "cvss": "8.8",
+      "vuln_files": [
+        {
+          "file": "plugins/modules/source_control/bitbucket/bitbucket_pipeline_variable.py",
+          "language": "py",
+          "patched": true,
+          "functions": 5
+        }
+      ],
+      "context_files": 0,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2019-11780",
+      "cwe": "CWE-269",
+      "cwe_num": 269,
+      "cwe_all": [
+        "CWE-269"
+      ],
+      "language": "python",
+      "project": "odoo/odoo",
+      "commit_id": "843fd38a97f02b49dc09d7f55919072d272fd80e",
+      "commit_date": "2019-10-22T07:53:45Z",
+      "publish_date": "December 19, 2019",
+      "cvss": "8.1",
+      "vuln_files": [
+        {
+          "file": "addons/account/models/account_move.py",
+          "language": "py",
+          "patched": true,
+          "functions": 4
+        },
+        {
+          "file": "addons/delivery/models/sale_order.py",
+          "language": "py",
+          "patched": true,
+          "functions": 2
+        },
+        {
+          "file": "addons/event/models/event.py",
+          "language": "py",
+          "patched": true,
+          "functions": 3
+        },
+        {
+          "file": "addons/hr_recruitment/models/hr_recruitment.py",
+          "language": "py",
+          "patched": true,
+          "functions": 5
+        },
+        {
+          "file": "addons/sale/models/sale.py",
+          "language": "py",
+          "patched": true,
+          "functions": 2
+        }
+      ],
+      "context_files": 3,
+      "total_details": 9,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2017-2609",
+      "cwe": "CWE-200",
+      "cwe_num": 200,
+      "cwe_all": [
+        "CWE-200"
+      ],
+      "language": "java",
+      "project": "jenkinsci/jenkins",
+      "commit_id": "13905d8224899ba7332fe9af4e330ea96a2ae319",
+      "commit_date": "2017-01-05T21:11:09Z",
+      "publish_date": "May 22, 2018",
+      "cvss": "4.3",
+      "vuln_files": [
+        {
+          "file": "core/src/main/java/jenkins/model/Jenkins.java",
+          "language": "java",
+          "patched": false,
+          "functions": 1
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2021-41223",
+      "cwe": "CWE-125",
+      "cwe_num": 125,
+      "cwe_all": [
+        "CWE-125"
+      ],
+      "language": "python",
+      "project": "tensorflow/tensorflow",
+      "commit_id": "aab9998916c2ffbd8f0592059fad352622f89cda",
+      "commit_date": "2021-09-29T20:17:15Z",
+      "publish_date": "November 5, 2021",
+      "cvss": "7.1",
+      "vuln_files": [
+        {
+          "file": "tensorflow/python/ops/nn_fused_batchnorm_test.py",
+          "language": "py",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2012-3366",
+      "cwe": "CWE-78",
+      "cwe_num": 78,
+      "cwe_all": [
+        "CWE-78"
+      ],
+      "language": "python",
+      "project": "bcfg2/bcfg2",
+      "commit_id": "a524967e8d5c4c22e49cd619aed20c87a316c0be",
+      "commit_date": "2012-06-12T13:20:10Z",
+      "publish_date": "July 3, 2012",
+      "cvss": "8.8",
+      "vuln_files": [
+        {
+          "file": "src/lib/Server/Plugins/Trigger.py",
+          "language": "py",
+          "patched": true,
+          "functions": 2
+        }
+      ],
+      "context_files": 0,
+      "total_details": 1,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2015-10068",
+      "cwe": "CWE-89",
+      "cwe_num": 89,
+      "cwe_all": [
+        "CWE-89"
+      ],
+      "language": "java",
+      "project": "danynab/movify-j",
+      "commit_id": "c3085e01936a4d7eff1eda3093f25d56cc4d2ec5",
+      "commit_date": "2015-03-14T17:09:36Z",
+      "publish_date": "January 18, 2023",
+      "cvss": "9.8",
+      "vuln_files": [
+        {
+          "file": "app/controllers/WebplayerController.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2022-31194",
+      "cwe": "CWE-22",
+      "cwe_num": 22,
+      "cwe_all": [
+        "CWE-22"
+      ],
+      "language": "java",
+      "project": "dspace/dspace",
+      "commit_id": "7569c6374aefeafb996e202cf8d631020eda5f24",
+      "commit_date": "2022-05-27T23:51:28Z",
+      "publish_date": "August 1, 2022",
+      "cvss": "5.3",
+      "vuln_files": [
+        {
+          "file": "dspace-jspui/src/main/java/org/dspace/app/webui/servlet/SubmissionController.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2021-33950",
+      "cwe": "CWE-611",
+      "cwe_num": 611,
+      "cwe_all": [
+        "CWE-611"
+      ],
+      "language": "java",
+      "project": "openkm/document-management-system",
+      "commit_id": "ce1d82329615aea6aa9f2cc6508c1fe7891e34b5",
+      "commit_date": "2021-05-20T06:40:19Z",
+      "publish_date": "February 17, 2023",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "src/main/java/com/openkm/extractor/OpenOfficeTextExtractor.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "src/main/java/com/openkm/extractor/XMLTextExtractor.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 2,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2018-8088",
+      "cwe": "CWE-502",
+      "cwe_num": 502,
+      "cwe_all": [
+        "CWE-502"
+      ],
+      "language": "java",
+      "project": "qos-ch/slf4j",
+      "commit_id": "d2b27fba88e983f921558da27fc29b5f5d269405",
+      "commit_date": "2018-03-14T00:09:26Z",
+      "publish_date": "March 20, 2018",
+      "cvss": "9.8",
+      "vuln_files": [
+        {
+          "file": "slf4j-ext/src/main/java/org/slf4j/ext/EventData.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 1,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2012-4456",
+      "cwe": "CWE-287",
+      "cwe_num": 287,
+      "cwe_all": [
+        "CWE-287"
+      ],
+      "language": "python",
+      "project": "openstack/keystone",
+      "commit_id": "14b136aed9d988f5a8f3e699bd4577c9b874d6c1",
+      "commit_date": "2012-06-26T18:18:21Z",
+      "publish_date": "October 9, 2012",
+      "cvss": "7.3",
+      "vuln_files": [
+        {
+          "file": "keystone/identity/core.py",
+          "language": "py",
+          "patched": true,
+          "functions": 7
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2020-11010",
+      "cwe": "CWE-89",
+      "cwe_num": 89,
+      "cwe_all": [
+        "CWE-89"
+      ],
+      "language": "python",
+      "project": "tortoise/tortoise-orm",
+      "commit_id": "91c364053e0ddf77edc5442914c6f049512678b3",
+      "commit_date": "2020-04-18T14:58:20Z",
+      "publish_date": "April 28, 2020",
+      "cvss": "8.8",
+      "vuln_files": [
+        {
+          "file": "tortoise/backends/mysql/executor.py",
+          "language": "py",
+          "patched": true,
+          "functions": 8
+        }
+      ],
+      "context_files": 2,
+      "total_details": 4,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2022-35988",
+      "cwe": "CWE-617",
+      "cwe_num": 617,
+      "cwe_all": [
+        "CWE-617"
+      ],
+      "language": "python",
+      "project": "tensorflow/tensorflow",
+      "commit_id": "c55b476aa0e0bd4ee99d0f3ad18d9d706cd1260a",
+      "commit_date": "2022-07-20T20:02:29Z",
+      "publish_date": "September 16, 2022",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "tensorflow/python/kernel_tests/linalg/svd_op_test.py",
+          "language": "py",
+          "patched": true,
+          "functions": 9
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2021-43818",
+      "cwe": "CWE-79",
+      "cwe_num": 79,
+      "cwe_all": [
+        "CWE-79",
+        "CWE-74"
+      ],
+      "language": "python",
+      "project": "lxml/lxml",
+      "commit_id": "a3eacbc0dcf1de1c822ec29fb7d090a4b1712a9c",
+      "commit_date": "2021-12-12T14:10:58Z",
+      "publish_date": "December 13, 2021",
+      "cvss": "7.1",
+      "vuln_files": [
+        {
+          "file": "src/lxml/__init__.py",
+          "language": "py",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 2,
+      "total_details": 3,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2021-41115",
+      "cwe": "CWE-400",
+      "cwe_num": 400,
+      "cwe_all": [
+        "CWE-400",
+        "CWE-697",
+        "CWE-1333"
+      ],
+      "language": "python",
+      "project": "zulip/zulip",
+      "commit_id": "e2d303c1bb5f538d17dc3d9134bc8858bdece781",
+      "commit_date": "2021-10-04T17:24:37Z",
+      "publish_date": "October 7, 2021",
+      "cvss": "6.5",
+      "vuln_files": [
+        {
+          "file": "zerver/models.py",
+          "language": "py",
+          "patched": true,
+          "functions": 132
+        }
+      ],
+      "context_files": 4,
+      "total_details": 6,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2023-4138",
+      "cwe": "CWE-770",
+      "cwe_num": 770,
+      "cwe_all": [
+        "CWE-770"
+      ],
+      "language": "python",
+      "project": "ikus060/rdiffweb",
+      "commit_id": "feef0d7b11d86aed29bf98c21526088117964d85",
+      "commit_date": "2023-06-01T18:44:40Z",
+      "publish_date": "August 3, 2023",
+      "cvss": "6.5",
+      "vuln_files": [
+        {
+          "file": "rdiffweb/controller/page_pref_notification.py",
+          "language": "py",
+          "patched": false,
+          "functions": 4
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2021-34363",
+      "cwe": "CWE-22",
+      "cwe_num": 22,
+      "cwe_all": [
+        "CWE-22"
+      ],
+      "language": "python",
+      "project": "nvbn/thefuck",
+      "commit_id": "e343c577cd7da4d304b837d4a07ab4df1e023092",
+      "commit_date": "2021-06-08T20:04:51Z",
+      "publish_date": "June 10, 2021",
+      "cvss": "9.1",
+      "vuln_files": [
+        {
+          "file": "thefuck/rules/dirty_unzip.py",
+          "language": "py",
+          "patched": true,
+          "functions": 4
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2015-4706",
+      "cwe": "CWE-79",
+      "cwe_num": 79,
+      "cwe_all": [
+        "CWE-79"
+      ],
+      "language": "python",
+      "project": "ipython/ipython",
+      "commit_id": "7222bd53ad089a65fd610fab4626f9d0ab47dfce",
+      "commit_date": "2015-06-22T00:01:08Z",
+      "publish_date": "September 21, 2017",
+      "cvss": "6.1",
+      "vuln_files": [
+        {
+          "file": "IPython/html/services/clusters/handlers.py",
+          "language": "py",
+          "patched": false,
+          "functions": 3
+        },
+        {
+          "file": "IPython/html/services/config/handlers.py",
+          "language": "py",
+          "patched": false,
+          "functions": 1
+        },
+        {
+          "file": "IPython/html/services/contents/handlers.py",
+          "language": "py",
+          "patched": false,
+          "functions": 6
+        },
+        {
+          "file": "IPython/html/services/kernels/handlers.py",
+          "language": "py",
+          "patched": false,
+          "functions": 4
+        },
+        {
+          "file": "IPython/html/services/kernelspecs/handlers.py",
+          "language": "py",
+          "patched": false,
+          "functions": 3
+        },
+        {
+          "file": "IPython/html/services/nbconvert/handlers.py",
+          "language": "py",
+          "patched": false,
+          "functions": 1
+        },
+        {
+          "file": "IPython/html/services/security/handlers.py",
+          "language": "py",
+          "patched": false,
+          "functions": 1
+        },
+        {
+          "file": "IPython/html/services/sessions/handlers.py",
+          "language": "py",
+          "patched": false,
+          "functions": 2
+        },
+        {
+          "file": "IPython/html/terminal/api_handlers.py",
+          "language": "py",
+          "patched": false,
+          "functions": 2
+        }
+      ],
+      "context_files": 1,
+      "total_details": 11,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2021-23393",
+      "cwe": "CWE-601",
+      "cwe_num": 601,
+      "cwe_all": [
+        "CWE-601"
+      ],
+      "language": "python",
+      "project": "briancappello/flask-unchained",
+      "commit_id": "71e36b28166f9ffbe0a991f51127f0984f7e6a40",
+      "commit_date": "2021-05-27T18:39:02Z",
+      "publish_date": "June 10, 2021",
+      "cvss": "5.4",
+      "vuln_files": [
+        {
+          "file": "flask_unchained/bundles/controller/utils.py",
+          "language": "py",
+          "patched": true,
+          "functions": 12
+        }
+      ],
+      "context_files": 1,
+      "total_details": 3,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2022-24897",
+      "cwe": "CWE-668",
+      "cwe_num": 668,
+      "cwe_all": [
+        "CWE-668",
+        "CWE-22"
+      ],
+      "language": "java",
+      "project": "xwiki/xwiki-commons",
+      "commit_id": "215951cfb0f808d0bf5b1097c9e7d1e503449ab8",
+      "commit_date": "2021-01-06T09:11:42Z",
+      "publish_date": "May 2, 2022",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "xwiki-commons-core/xwiki-commons-velocity/src/main/java/org/xwiki/velocity/introspection/SecureIntrospector.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 2,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2023-25693",
+      "cwe": "CWE-20",
+      "cwe_num": 20,
+      "cwe_all": [
+        "CWE-20"
+      ],
+      "language": "python",
+      "project": "apache/airflow",
+      "commit_id": "32c571e5926983903ac8b9017c36f14137a797a5",
+      "commit_date": "2023-02-13T23:29:03Z",
+      "publish_date": "February 24, 2023",
+      "cvss": "9.8",
+      "vuln_files": [
+        {
+          "file": "airflow/providers/google/cloud/example_dags/example_cloud_sql_query.py",
+          "language": "py",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "airflow/providers/google/cloud/hooks/cloud_sql.py",
+          "language": "py",
+          "patched": true,
+          "functions": 4
+        },
+        {
+          "file": "airflow/providers/google/cloud/operators/cloud_sql.py",
+          "language": "py",
+          "patched": true,
+          "functions": 10
+        }
+      ],
+      "context_files": 0,
+      "total_details": 3,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2023-34237",
+      "cwe": "CWE-94",
+      "cwe_num": 94,
+      "cwe_all": [
+        "CWE-94"
+      ],
+      "language": "python",
+      "project": "sabnzbd/sabnzbd",
+      "commit_id": "422b4fce7bfd56e95a315be0400cdfdc585df7cc",
+      "commit_date": "2023-05-31T19:16:15Z",
+      "publish_date": "June 7, 2023",
+      "cvss": "9.8",
+      "vuln_files": [
+        {
+          "file": "sabnzbd/newsunpack.py",
+          "language": "py",
+          "patched": true,
+          "functions": 33
+        },
+        {
+          "file": "sabnzbd/notifier.py",
+          "language": "py",
+          "patched": true,
+          "functions": 14
+        }
+      ],
+      "context_files": 0,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2014-9720",
+      "cwe": "CWE-203",
+      "cwe_num": 203,
+      "cwe_all": [
+        "CWE-203"
+      ],
+      "language": "python",
+      "project": "tornadoweb/tornado",
+      "commit_id": "1c36307463b1e8affae100bf9386948e6c1b2308",
+      "commit_date": "2014-05-27T00:44:07Z",
+      "publish_date": "January 24, 2020",
+      "cvss": "6.5",
+      "vuln_files": [
+        {
+          "file": "tornado/util.py",
+          "language": "py",
+          "patched": true,
+          "functions": 6
+        },
+        {
+          "file": "tornado/websocket.py",
+          "language": "py",
+          "patched": true,
+          "functions": 9
+        }
+      ],
+      "context_files": 2,
+      "total_details": 5,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2015-8213",
+      "cwe": "CWE-200",
+      "cwe_num": 200,
+      "cwe_all": [
+        "CWE-200"
+      ],
+      "language": "python",
+      "project": "django/django",
+      "commit_id": "316bc3fc9437c5960c24baceb93c73f1939711e4",
+      "commit_date": "2015-11-24T16:20:29Z",
+      "publish_date": "December 7, 2015",
+      "cvss": "5.3",
+      "vuln_files": [
+        {
+          "file": "django/utils/formats.py",
+          "language": "py",
+          "patched": true,
+          "functions": 10
+        }
+      ],
+      "context_files": 3,
+      "total_details": 4,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2022-24881",
+      "cwe": "CWE-20",
+      "cwe_num": 20,
+      "cwe_all": [
+        "CWE-20"
+      ],
+      "language": "java",
+      "project": "ballcat-projects/ballcat-codegen",
+      "commit_id": "84a7cb38daf0295b93aba21d562ec627e4eb463b",
+      "commit_date": "2022-04-25T07:56:06Z",
+      "publish_date": "April 26, 2022",
+      "cvss": "9.8",
+      "vuln_files": [
+        {
+          "file": "ballcat-codegen-backend/src/main/java/com/hccake/ballcat/codegen/engine/TemplateEngineDelegator.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "ballcat-codegen-backend/src/main/java/com/hccake/ballcat/codegen/exception/TemplateRenderException.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "ballcat-codegen-backend/src/main/java/com/hccake/ballcat/codegen/service/impl/GeneratorServiceImpl.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 3,
+      "total_details": 6,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2023-25692",
+      "cwe": "CWE-20",
+      "cwe_num": 20,
+      "cwe_all": [
+        "CWE-20"
+      ],
+      "language": "python",
+      "project": "apache/airflow",
+      "commit_id": "32c571e5926983903ac8b9017c36f14137a797a5",
+      "commit_date": "2023-02-13T23:29:03Z",
+      "publish_date": "February 24, 2023",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "airflow/providers/google/cloud/example_dags/example_cloud_sql_query.py",
+          "language": "py",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "airflow/providers/google/cloud/hooks/cloud_sql.py",
+          "language": "py",
+          "patched": true,
+          "functions": 4
+        }
+      ],
+      "context_files": 0,
+      "total_details": 3,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2021-41269",
+      "cwe": "CWE-94",
+      "cwe_num": 94,
+      "cwe_all": [
+        "CWE-94"
+      ],
+      "language": "java",
+      "project": "jmrozanec/cron-utils",
+      "commit_id": "cfd2880f80e62ea74b92fa83474c2aabdb9899da",
+      "commit_date": "2021-10-30T13:12:11Z",
+      "publish_date": "November 15, 2021",
+      "cvss": "9.8",
+      "vuln_files": [
+        {
+          "file": "src/main/java/com/cronutils/parser/CronParser.java",
+          "language": "java",
+          "patched": false,
+          "functions": 1
+        }
+      ],
+      "context_files": 1,
+      "total_details": 4,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2022-35969",
+      "cwe": "CWE-617",
+      "cwe_num": 617,
+      "cwe_all": [
+        "CWE-617"
+      ],
+      "language": "python",
+      "project": "tensorflow/tensorflow",
+      "commit_id": "50156d547b9a1da0144d7babe665cf690305b33c",
+      "commit_date": "2022-07-26T19:13:16Z",
+      "publish_date": "September 16, 2022",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "tensorflow/python/kernel_tests/nn_ops/conv_ops_test.py",
+          "language": "py",
+          "patched": true,
+          "functions": 7
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2020-5245",
+      "cwe": "CWE-74",
+      "cwe_num": 74,
+      "cwe_all": [
+        "CWE-74"
+      ],
+      "language": "java",
+      "project": "dropwizard/dropwizard",
+      "commit_id": "d87d1e4f8e20f6494c0232bf8560c961b46db634",
+      "commit_date": "2020-02-20T01:36:40Z",
+      "publish_date": "February 24, 2020",
+      "cvss": "8.8",
+      "vuln_files": [
+        {
+          "file": "dropwizard-validation/src/main/java/io/dropwizard/validation/selfvalidating/ViolationCollector.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 2,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2015-6240",
+      "cwe": "CWE-59",
+      "cwe_num": 59,
+      "cwe_all": [
+        "CWE-59"
+      ],
+      "language": "python",
+      "project": "ansible/ansible",
+      "commit_id": "ca2f2c4ebd7b5e097eab0a710f79c1f63badf95b",
+      "commit_date": "2015-06-19T16:41:48Z",
+      "publish_date": "June 7, 2017",
+      "cvss": "7.8",
+      "vuln_files": [
+        {
+          "file": "lib/ansible/plugins/connections/jail.py",
+          "language": "py",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2023-5690",
+      "cwe": "CWE-352",
+      "cwe_num": 352,
+      "cwe_all": [
+        "CWE-352"
+      ],
+      "language": "python",
+      "project": "modoboa/modoboa",
+      "commit_id": "23e4c25511c66c0548da001236f47e19e3f9e4d9",
+      "commit_date": "2023-10-17T13:06:30Z",
+      "publish_date": "October 20, 2023",
+      "cvss": "8.8",
+      "vuln_files": [
+        {
+          "file": "modoboa/core/views/auth.py",
+          "language": "py",
+          "patched": false,
+          "functions": 5
+        }
+      ],
+      "context_files": 5,
+      "total_details": 6,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2022-21700",
+      "cwe": "CWE-400",
+      "cwe_num": 400,
+      "cwe_all": [
+        "CWE-400"
+      ],
+      "language": "java",
+      "project": "micronaut-projects/micronaut-core",
+      "commit_id": "b8ec32c311689667c69ae7d9f9c3b3a8abc96fe3",
+      "commit_date": "2019-11-18T07:23:08Z",
+      "publish_date": "January 18, 2022",
+      "cvss": "5.3",
+      "vuln_files": [
+        {
+          "file": "core/src/main/java/io/micronaut/core/convert/DefaultArgumentConversionContext.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "core/src/main/java/io/micronaut/core/type/DefaultArgument.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "http-server-netty/src/main/java/io/micronaut/http/server/netty/RoutingInBoundHandler.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "http-server-netty/src/main/java/io/micronaut/http/server/netty/binders/CompletableFutureBodyBinder.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "http-server-netty/src/main/java/io/micronaut/http/server/netty/binders/PublisherBodyBinder.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "http-server/src/main/java/io/micronaut/http/server/cors/CorsFilter.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "http-server/src/main/java/io/micronaut/http/server/cors/CorsOriginConverter.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "http/src/main/java/io/micronaut/http/MediaType.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "runtime/src/main/java/io/micronaut/cache/interceptor/CacheInterceptor.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "runtime/src/main/java/io/micronaut/scheduling/io/watch/FileWatchCondition.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "session/src/main/java/io/micronaut/session/binder/SessionArgumentBinder.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 7,
+      "total_details": 18,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2023-26475",
+      "cwe": "CWE-269",
+      "cwe_num": 269,
+      "cwe_all": [
+        "CWE-269"
+      ],
+      "language": "java",
+      "project": "xwiki/xwiki-platform",
+      "commit_id": "d87d7bfd8db18c20d3264f98c6deefeae93b99f7",
+      "commit_date": "2022-11-18T14:35:04Z",
+      "publish_date": "March 2, 2023",
+      "cvss": "8.8",
+      "vuln_files": [
+        {
+          "file": "xwiki-platform-core/xwiki-platform-oldcore/src/main/java/com/xpn/xwiki/internal/mandatory/XWikiCommentsDocumentInitializer.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 1,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2023-25663",
+      "cwe": "CWE-476",
+      "cwe_num": 476,
+      "cwe_all": [
+        "CWE-476"
+      ],
+      "language": "python",
+      "project": "tensorflow/tensorflow",
+      "commit_id": "239139d2ae6a81ae9ba499ad78b56d9b2931538a",
+      "commit_date": "2023-01-24T19:39:25Z",
+      "publish_date": "March 24, 2023",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "tensorflow/python/kernel_tests/data_structures/tensor_array_ops_test.py",
+          "language": "py",
+          "patched": true,
+          "functions": 3
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2015-4082",
+      "cwe": "CWE-264",
+      "cwe_num": 264,
+      "cwe_all": [
+        "CWE-264"
+      ],
+      "language": "python",
+      "project": "jborg/attic",
+      "commit_id": "78f9ad1faba7193ca7f0acccbc13b1ff6ebf9072",
+      "commit_date": "2015-04-06T21:07:10Z",
+      "publish_date": "August 18, 2017",
+      "cvss": "6.5",
+      "vuln_files": [
+        {
+          "file": "attic/archiver.py",
+          "language": "py",
+          "patched": true,
+          "functions": 2
+        },
+        {
+          "file": "attic/testsuite/archiver.py",
+          "language": "py",
+          "patched": true,
+          "functions": 5
+        }
+      ],
+      "context_files": 2,
+      "total_details": 4,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2021-39286",
+      "cwe": "CWE-79",
+      "cwe_num": 79,
+      "cwe_all": [
+        "CWE-79"
+      ],
+      "language": "python",
+      "project": "webrecorder/pywb",
+      "commit_id": "f7bd84cdacdd665ff73ae8d09a202f60be2ebae9",
+      "commit_date": "2021-06-15T00:09:00Z",
+      "publish_date": "August 18, 2021",
+      "cvss": "6.1",
+      "vuln_files": [
+        {
+          "file": "pywb/manager/locmanager.py",
+          "language": "py",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "setup.py",
+          "language": "py",
+          "patched": true,
+          "functions": 6
+        }
+      ],
+      "context_files": 11,
+      "total_details": 15,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2018-7889",
+      "cwe": "CWE-502",
+      "cwe_num": 502,
+      "cwe_all": [
+        "CWE-502"
+      ],
+      "language": "python",
+      "project": "kovidgoyal/calibre",
+      "commit_id": "aeb5b036a0bf657951756688b3c72bd68b6e4a7d",
+      "commit_date": "2018-03-07T04:37:11Z",
+      "publish_date": "October 3, 2022",
+      "cvss": "7.8",
+      "vuln_files": [
+        {
+          "file": "src/calibre/gui2/viewer/bookmarkmanager.py",
+          "language": "py",
+          "patched": true,
+          "functions": 2
+        }
+      ],
+      "context_files": 2,
+      "total_details": 3,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2023-36476",
+      "cwe": "CWE-200",
+      "cwe_num": 200,
+      "cwe_all": [
+        "CWE-200",
+        "CWE-522"
+      ],
+      "language": "python",
+      "project": "vlinkz/calamares-nixos-extensions",
+      "commit_id": "837ca4da5521a74d3b5ca6f7b88890a6713faa22",
+      "commit_date": "2023-06-28T15:44:46Z",
+      "publish_date": "June 28, 2023",
+      "cvss": "5.5",
+      "vuln_files": [
+        {
+          "file": "modules/nixos/main.py",
+          "language": "py",
+          "patched": true,
+          "functions": 4
+        }
+      ],
+      "context_files": 0,
+      "total_details": 1,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2021-3632",
+      "cwe": "CWE-287",
+      "cwe_num": 287,
+      "cwe_all": [
+        "CWE-287"
+      ],
+      "language": "java",
+      "project": "keycloak/keycloak",
+      "commit_id": "65480cb5a11630909c086f79d396004499fbd1e4",
+      "commit_date": "2021-08-03T13:49:45Z",
+      "publish_date": "August 26, 2022",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "services/src/main/java/org/keycloak/authentication/authenticators/browser/WebAuthnPasswordlessAuthenticatorFactory.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 1,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2023-29506",
+      "cwe": "CWE-79",
+      "cwe_num": 79,
+      "cwe_all": [
+        "CWE-79"
+      ],
+      "language": "java",
+      "project": "xwiki/xwiki-platform",
+      "commit_id": "1943ea26c967ef868fb5f67c487d98d97cba0380",
+      "commit_date": "2022-11-15T15:31:20Z",
+      "publish_date": "April 16, 2023",
+      "cvss": "6.1",
+      "vuln_files": [
+        {
+          "file": "xwiki-platform-core/xwiki-platform-security/xwiki-platform-security-authentication/xwiki-platform-security-authentication-default/src/main/java/org/xwiki/security/authentication/internal/resource/AuthenticationResourceReferenceHandler.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 2,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2016-4989",
+      "cwe": "CWE-77",
+      "cwe_num": 77,
+      "cwe_all": [
+        "CWE-77"
+      ],
+      "language": "python",
+      "project": "fedora-selinux/setroubleshoot",
+      "commit_id": "e69378d7e82a503534d29c5939fa219341e8f2ad",
+      "commit_date": "2016-06-21T09:13:06Z",
+      "publish_date": "April 11, 2017",
+      "cvss": "7.0",
+      "vuln_files": [
+        {
+          "file": "framework/src/setroubleshoot/audit_data.py",
+          "language": "py",
+          "patched": true,
+          "functions": 11
+        }
+      ],
+      "context_files": 3,
+      "total_details": 4,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2012-4520",
+      "cwe": "CWE-20",
+      "cwe_num": 20,
+      "cwe_all": [
+        "CWE-20"
+      ],
+      "language": "python",
+      "project": "django/django",
+      "commit_id": "92d3430f12171f16f566c9050c40feefb830a4a3",
+      "commit_date": "2012-10-17T21:40:41Z",
+      "publish_date": "November 18, 2012",
+      "cvss": "9.8",
+      "vuln_files": [
+        {
+          "file": "django/contrib/auth/views.py",
+          "language": "py",
+          "patched": true,
+          "functions": 5
+        },
+        {
+          "file": "django/http/__init__.py",
+          "language": "py",
+          "patched": true,
+          "functions": 21
+        }
+      ],
+      "context_files": 1,
+      "total_details": 4,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2020-21316",
+      "cwe": "CWE-79",
+      "cwe_num": 79,
+      "cwe_all": [
+        "CWE-79"
+      ],
+      "language": "java",
+      "project": "94fzb/zrlog",
+      "commit_id": "b921c1ae03b8290f438657803eee05226755c941",
+      "commit_date": "2019-10-24T14:31:14Z",
+      "publish_date": "June 15, 2021",
+      "cvss": "6.1",
+      "vuln_files": [
+        {
+          "file": "common/src/main/java/com/zrlog/web/util/WebTools.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "web/src/main/java/com/zrlog/web/Application.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "web/src/main/java/com/zrlog/web/config/ZrLogConfig.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "web/src/main/java/com/zrlog/web/interceptor/TemplateHelper.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 8,
+      "total_details": 19,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2022-0265",
+      "cwe": "CWE-611",
+      "cwe_num": 611,
+      "cwe_all": [
+        "CWE-611"
+      ],
+      "language": "java",
+      "project": "hazelcast/hazelcast",
+      "commit_id": "4d6b666cd0291abd618c3b95cdbb51aa4208e748",
+      "commit_date": "2022-01-19T08:37:38Z",
+      "publish_date": "March 3, 2022",
+      "cvss": "7.2",
+      "vuln_files": [
+        {
+          "file": "hazelcast/src/main/java/com/hazelcast/internal/config/AbstractXmlConfigRootTagRecognizer.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 2,
+      "total_details": 3,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2023-42809",
+      "cwe": "CWE-502",
+      "cwe_num": 502,
+      "cwe_all": [
+        "CWE-502"
+      ],
+      "language": "java",
+      "project": "redisson/redisson",
+      "commit_id": "fe6a2571801656ff1599ef87bdee20f519a5d1fe",
+      "commit_date": "2023-06-01T07:08:05Z",
+      "publish_date": "October 4, 2023",
+      "cvss": "8.8",
+      "vuln_files": [
+        {
+          "file": "redisson/src/main/java/org/redisson/codec/CustomObjectInputStream.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        },
+        {
+          "file": "redisson/src/main/java/org/redisson/codec/SerializationCodec.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 2,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2016-1000343",
+      "cwe": "CWE-310",
+      "cwe_num": 310,
+      "cwe_all": [
+        "CWE-310"
+      ],
+      "language": "java",
+      "project": "bcgit/bc-java",
+      "commit_id": "50a53068c094d6cff37659da33c9b4505becd389",
+      "commit_date": "2016-11-03T23:04:21Z",
+      "publish_date": "June 4, 2018",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "prov/src/main/java/org/bouncycastle/jcajce/provider/asymmetric/dsa/KeyPairGeneratorSpi.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 2,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2022-24761",
+      "cwe": "CWE-444",
+      "cwe_num": 444,
+      "cwe_all": [
+        "CWE-444"
+      ],
+      "language": "python",
+      "project": "pylons/waitress",
+      "commit_id": "9e0b8c801e4d505c2ffc91b891af4ba48af715e0",
+      "commit_date": "2022-03-16T21:26:15Z",
+      "publish_date": "March 17, 2022",
+      "cvss": "7.8",
+      "vuln_files": [
+        {
+          "file": "src/waitress/utilities.py",
+          "language": "py",
+          "patched": false,
+          "functions": 16
+        }
+      ],
+      "context_files": 6,
+      "total_details": 9,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2023-36053",
+      "cwe": "CWE-1333",
+      "cwe_num": 1333,
+      "cwe_all": [
+        "CWE-1333"
+      ],
+      "language": "python",
+      "project": "django/django",
+      "commit_id": "ad0410ec4f458aa39803e5f6b9a3736527062dcd",
+      "commit_date": "2023-07-03T06:16:55Z",
+      "publish_date": "July 3, 2023",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "django/forms/fields.py",
+          "language": "py",
+          "patched": true,
+          "functions": 33
+        }
+      ],
+      "context_files": 7,
+      "total_details": 10,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2021-41197",
+      "cwe": "CWE-190",
+      "cwe_num": 190,
+      "cwe_all": [
+        "CWE-190"
+      ],
+      "language": "python",
+      "project": "tensorflow/tensorflow",
+      "commit_id": "7c1692bd417eb4f9b33ead749a41166d6080af85",
+      "commit_date": "2021-08-31T23:29:59Z",
+      "publish_date": "November 5, 2021",
+      "cvss": "5.5",
+      "vuln_files": [
+        {
+          "file": "tensorflow/python/ops/image_ops_test.py",
+          "language": "py",
+          "patched": true,
+          "functions": 43
+        }
+      ],
+      "context_files": 1,
+      "total_details": 2,
+      "source_volume": "python"
+    },
+    {
+      "cve_id": "CVE-2022-31196",
+      "cwe": "CWE-918",
+      "cwe_num": 918,
+      "cwe_all": [
+        "CWE-918"
+      ],
+      "language": "java",
+      "project": "vran-dev/databasir",
+      "commit_id": "226c20e0c9124037671a91d6b3e5083bd2462058",
+      "commit_date": "2022-07-29T03:18:51Z",
+      "publish_date": "September 2, 2022",
+      "cvss": "7.5",
+      "vuln_files": [
+        {
+          "file": "core/src/main/java/com/databasir/core/infrastructure/driver/DriverResources.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 0,
+      "total_details": 1,
+      "source_volume": "java"
+    },
+    {
+      "cve_id": "CVE-2021-22113",
+      "cwe": "CWE-863",
+      "cwe_num": 863,
+      "cwe_all": [
+        "CWE-863"
+      ],
+      "language": "java",
+      "project": "spring-cloud/spring-cloud-netflix",
+      "commit_id": "8ecb3dca511c3ce0454e42ac31ee2331d7318c07",
+      "commit_date": "2021-02-11T10:58:55Z",
+      "publish_date": "February 23, 2021",
+      "cvss": "5.3",
+      "vuln_files": [
+        {
+          "file": "spring-cloud-netflix-zuul/src/main/java/org/springframework/cloud/netflix/zuul/filters/SimpleRouteLocator.java",
+          "language": "java",
+          "patched": true,
+          "functions": 1
+        }
+      ],
+      "context_files": 2,
+      "total_details": 4,
+      "source_volume": "java"
+    }
+  ]
+}

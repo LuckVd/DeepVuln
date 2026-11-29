@@ -1,5 +1,5 @@
 /**
- * @name SQL Injection via Template Literals
+ * @name SQL Injection via Template Literals (custom)
  * @description Detects SQL injection vulnerabilities where user input is
  *              interpolated into SQL queries using template literals.
  * @kind path-problem
@@ -12,10 +12,10 @@
  */
 
 import javascript
-import semmle.javascript.dataflow.FlowSources
-import semmle.javascript.security.SqlInjectionQuery
+import semmle.javascript.security.dataflow.SqlInjectionQuery
+import SqlInjectionFlow::PathGraph
 
-from SqlInjectionConfig config, DataFlow::PathNode source, DataFlow::PathNode sink
-where config.hasFlowPath(source, sink)
+from SqlInjectionFlow::PathNode source, SqlInjectionFlow::PathNode sink
+where SqlInjectionFlow::flowPath(source, sink)
 select sink.getNode(), source, sink, "SQL injection from $@.",
   source.getNode(), "user input"

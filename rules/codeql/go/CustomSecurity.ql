@@ -1,5 +1,5 @@
 /**
- * @name SQL Injection via String Concatenation
+ * @name SQL Injection via String Concatenation (custom)
  * @description Detects SQL injection vulnerabilities in Go where user input
  *              is concatenated into SQL queries.
  * @kind path-problem
@@ -12,10 +12,10 @@
  */
 
 import go
-import semmle.go.dataflow.FlowSources
-import semmle.go.security.SqlInjectionQuery
+import semmle.go.security.SqlInjection
+import SqlInjection::Flow::PathGraph
 
-from SqlInjectionConfig config, DataFlow::PathNode source, DataFlow::PathNode sink
-where config.hasFlowPath(source, sink)
+from SqlInjection::Flow::PathNode source, SqlInjection::Flow::PathNode sink
+where SqlInjection::Flow::flowPath(source, sink)
 select sink.getNode(), source, sink, "SQL injection from $@.",
   source.getNode(), "user input"

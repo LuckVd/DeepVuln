@@ -601,7 +601,11 @@ class ScanOrchestrator:
             if not engine or not isinstance(raw, dict):
                 continue
             try:
-                self.scan_results[engine] = ScanResult.model_validate(raw)
+                restored = ScanResult.model_validate(raw)
+                from src.layers.l3_analysis.evidence_policy import invalidate_legacy_verdict
+                for finding in restored.findings:
+                    invalidate_legacy_verdict(finding, Path(restored.source_path))
+                self.scan_results[engine] = restored
             except Exception as exc:
                 logger.warning(f"checkpoint: failed to restore {engine} findings: {exc}")
 
@@ -1332,6 +1336,34 @@ class ScanOrchestrator:
             )
             return None
 
+    def _emit_agent_ledger_event(self, event_type: str, data: dict[str, Any]) -> None:
+        """Sync bridge: engine process-ledger events → scan_events persistence.
+
+        The agent engine calls this from sync contexts (discovery, session
+        ledger bookkeeping). Scheduling onto the running loop keeps it
+        fire-and-forget; any failure is swallowed — telemetry must never
+        break a scan (mirrors the adversarial callback pattern).
+        """
+        if not self.progress_callback or not hasattr(
+            self.progress_callback, "broadcast_event"
+        ):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        try:
+            loop.create_task(
+                self.progress_callback.broadcast_event(
+                    event_type=event_type, data=data
+                )
+            )
+        except Exception as e:  # noqa: BLE001 — ledger is best-effort
+            logger.debug(
+                f"Scan {self.scan_id}: agent ledger event '{event_type}' "
+                f"not scheduled: {e}"
+            )
+
     async def _on_agent_task_complete(
         self, task_id: str, findings_payloads: list[dict]
     ) -> None:
@@ -1378,7 +1410,10 @@ class ScanOrchestrator:
         if name == "semgrep":
             # Basic tech stack info
             options["tech_stack"] = self.tech_stack
-            options["use_rule_gating"] = True
+            # 规则门控可经 scan config 关闭（benchmark 场景：碎片暂存目录无
+            # pom.xml/requirements.txt，tech_stack 判不出 → 核心规则族被误禁，
+            # 2026-11 全量跑 50 扫 semgrep 0 产出）。默认开，保持线上行为。
+            options["use_rule_gating"] = bool(self.config.get("semgrep_rule_gating", True))
             options["use_finding_budget"] = True
             # Load the Semgrep registry rules. Without an explicit config source
             # Semgrep falls back to its minimal built-in defaults and finds
@@ -1456,6 +1491,13 @@ class ScanOrchestrator:
             if self.llm_client:
                 options["llm_client"] = self.llm_client
                 logger.info(f"Scan {self.scan_id}: Passing LLM client to agent engine")
+
+            # MERO-22 stage 1: process-ledger event emitter. The engine's
+            # file-discovery/filter events, per-session ledgers (LLM calls,
+            # tokens, stop reasons, chunk coverage, invalid candidates) and
+            # parse failures persist to scan_events, so every FN can be
+            # attributed to a stage instead of reverse-engineered from logs.
+            options["event_emitter"] = self._emit_agent_ledger_event
 
             # Add database context for more informed analysis
             databases = self.tech_stack.get("databases", [])
@@ -2137,7 +2179,15 @@ class ScanOrchestrator:
             found = False
             for finding in all_findings:
                 if finding.id == finding_id:
-                    # Store result in finding metadata
+                    # Defend the persistence boundary as well as the service.
+                    from src.layers.l3_analysis.evidence_policy import has_confirming_evidence, has_exclusion_evidence
+                    raw_status = result.get("status")
+                    if (
+                        raw_status == "confirmed" and not has_confirming_evidence(finding)
+                    ) or (
+                        raw_status == "rejected" and not has_exclusion_evidence(finding)
+                    ):
+                        result = {**result, "model_status": raw_status, "status": "uncertain"}
                     finding.metadata = finding.metadata or {}
                     finding.metadata["adversarial_verification"] = result
 
@@ -2328,7 +2378,15 @@ class ScanOrchestrator:
         Returns:
             Status string: confirmed, false_positive, conditional, or pending
         """
+        from src.layers.l3_analysis.evidence_policy import has_confirming_evidence, has_exclusion_evidence
         metadata = finding_data.metadata or {}
+
+        def gate_status(mapped: str) -> str:
+            if mapped == "confirmed" and not has_confirming_evidence(finding_data):
+                return "conditional"
+            if mapped == "false_positive" and not has_exclusion_evidence(finding_data):
+                return "conditional"
+            return mapped
 
         # 1. Check adversarial verification result (highest priority)
         adversarial = metadata.get("adversarial_verification")
@@ -2346,7 +2404,7 @@ class ScanOrchestrator:
                 logger.debug(
                     f"Finding {finding_data.id}: status={mapped} from adversarial ({adv_status})"
                 )
-                return mapped
+                return gate_status(mapped)
 
         # 2. Check adjudication result
         adjudication = metadata.get("adjudication")
@@ -2369,7 +2427,7 @@ class ScanOrchestrator:
                 logger.debug(
                     f"Finding {finding_data.id}: status={mapped} from adjudication ({adj_status})"
                 )
-                return mapped
+                return gate_status(mapped)
 
         # 3. Default pending
         return "pending"

@@ -794,20 +794,27 @@ def build_agent_system_prompt(vulnerability_focus: list[str] | None = None) -> s
 
 ## submit_findings 条目格式（与单文件审计一致，另加 file 字段）
 
+每条候选（findings 与 suspicious_code 都是）必须通过输出契约检查，缺以下
+任一字段会被打回重交一次，仍不合规的条目将被丢弃并记录（不会变成占位结论）：
+
 - type: 漏洞类型 snake_case（如 sql_injection、command_injection、xss、ssrf、
-  path_traversal、crypto_misuse、deserialization、auth_bypass、info_disclosure）
+  path_traversal、path_injection、crypto_misuse、deserialization、auth_bypass、
+  info_disclosure、xxe、open_redirect）—— 必填，机制层面的具体类型，
+  禁止用 suspicious / unknown 等泛型占位
 - file: 漏洞所在文件的仓库相对路径（必填）
+- line / end_line: 全局行号（必填，正整数；以 read_file 显示的行号为准）
+- code_snippet: 漏洞代码原文（必填，从 read_file 输出中摘取真实代码）
 - severity: critical|high|medium|low|info
 - confidence: 0.0-1.0
-- title / description / recommendation: 必须使用中文
-- line / end_line: 行号
-- code_snippet: 漏洞代码
-- dataflow: 数据源 -> 处理 -> 汇点
+- title / description / recommendation: 必须使用中文且具体
+  （禁止 "Suspicious code pattern detected" / "Security issue" 之类泛型标题）
+- dataflow: 数据源 -> 处理 -> 汇点（污点类必填）
 - attack_surface: 攻击者如何到达（internal 表示外部不可达）
 - user_controlled: true/false —— 必须依据 get_call_chain 的实际调用证据判断，
   所有调用者都传硬编码字面量时必须为 false 且 severity 不高于 info/low
-- exploitation_conditions: 利用条件
-- cwe / owasp: 如 CWE-89 / A03:2021
+- exploitation_conditions: 利用前提（权限/配置/交互）
+- cwe / owasp: 结构化标识，如 CWE-89 / A03:2021（不确定 cwe 时留空，由机制
+  类型推断，不要编造）
 
 ## 关键纪律
 

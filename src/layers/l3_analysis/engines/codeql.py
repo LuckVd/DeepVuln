@@ -18,6 +18,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import yaml
 
@@ -32,6 +33,11 @@ from src.core.codeql_health import (
 )
 from src.core.logger.logger import get_logger
 from src.layers.l3_analysis.engines.base import BaseEngine, engine_registry
+from src.layers.l3_analysis.evidence_policy import (
+    EVIDENCE_SCHEMA_VERSION,
+    FLOW_RULE_CWES,
+    build_codeql_flow_evidence,
+)
 from src.layers.l3_analysis.models import (
     CodeLocation,
     CodeQLErrorType,
@@ -46,11 +52,11 @@ from src.layers.l3_analysis.models import (
 # Default cache directory for CodeQL databases
 DEFAULT_CACHE_DIR = Path("/tmp/codeql_cache")
 
-# Path to CodeQL rules configuration
-CODEQL_CONFIG_PATH = Path(__file__).parent.parent.parent.parent / "rules" / "codeql" / "config.yaml"
+# Path to CodeQL rules configuration（repo 根 = src/layers/l3_analysis/engines 往上五层）
+CODEQL_CONFIG_PATH = Path(__file__).parent.parent.parent.parent.parent / "rules" / "codeql" / "config.yaml"
 
 # Path to custom CodeQL queries
-CODEQL_CUSTOM_QUERIES_PATH = Path(__file__).parent.parent.parent.parent / "rules" / "codeql"
+CODEQL_CUSTOM_QUERIES_PATH = Path(__file__).parent.parent.parent.parent.parent / "rules" / "codeql"
 
 logger = get_logger(__name__)
 
@@ -971,6 +977,7 @@ class CodeQLEngine(BaseEngine):
             # Phase 0: Build project (if required and not using cached DB)
             build_diagnostic = None
             build_warnings = []
+            build_result = None
             if not skip_build and not use_cached_db:
                 # Extract readiness_info for the current language
                 readiness_info = None
@@ -1077,6 +1084,11 @@ class CodeQLEngine(BaseEngine):
                 db_success = True
                 logger.info("Skipping database creation - using cached database")
             else:
+                # If the build phase skipped the build (no build command detected /
+                # project not buildable), database creation must use no-op extraction
+                # instead of CodeQL autobuild — autobuild would fail on projects
+                # without any build files (e.g. staged benchmark sources).
+                build_skipped = bool(build_result and build_result.get("skipped"))
                 try:
                     db_success = await asyncio.wait_for(
                         self._create_database(
@@ -1084,7 +1096,7 @@ class CodeQLEngine(BaseEngine):
                             database_path=database_path,
                             language=codeql_lang,
                             overwrite=overwrite_database or self.enable_cache,
-                            skip_build=False,  # Always let CodeQL handle the build
+                            skip_build=build_skipped and not build_command,
                             build_command=build_command,  # Pass build_command for CodeQL to use
                         ),
                         timeout=self.build_timeout,
@@ -1889,13 +1901,22 @@ class CodeQLEngine(BaseEngine):
 
         # Handle build mode
         if skip_build:
-            # For languages that support --build-mode=none (C#), use it
-            # For others, use --command with a no-op command
-            if language == "csharp":
+            # --build-mode=none extracts without any build; supported for C#,
+            # Java, JavaScript/TypeScript, Python and Ruby (CodeQL >= 2.17).
+            # Go/C/C++ only support autobuild/manual: fall back to a no-op
+            # traced command there.
+            if language.lower() in (
+                "java",
+                "csharp",
+                "python",
+                "javascript",
+                "typescript",
+                "ruby",
+            ):
                 cmd.append("--build-mode=none")
-                logger.info("Using --build-mode=none (build step will be skipped)")
+                logger.info(f"Using --build-mode=none for {language} (build step skipped)")
             else:
-                # Use a no-op command for Go, Java, etc.
+                # Use a no-op command for Go, C/C++, etc.
                 cmd.extend(["--command", "echo 'Skipping build'"])
                 logger.info("Using no-op build command (build step will be skipped)")
         elif build_command:
@@ -2031,9 +2052,11 @@ class CodeQLEngine(BaseEngine):
                     cmd.append(query_suite)
 
             # Add custom query files if enabled
+            custom_paths: list[str] = []
             if self._use_custom_queries:
                 custom_queries = get_custom_queries_for_language(language)
                 for custom_query in custom_queries:
+                    custom_paths.append(str(custom_query))
                     cmd.append(str(custom_query))
                     logger.debug(f"Adding custom query: {custom_query}")
 
@@ -2054,6 +2077,18 @@ class CodeQLEngine(BaseEngine):
             ])
 
             returncode, stdout, stderr = await self.run_command(cmd)
+
+            if returncode != 0 and custom_paths:
+                # A broken custom query must not zero out the whole analysis:
+                # retry with the standard suite alone and degrade custom coverage.
+                retry_cmd = [a for a in cmd if a not in custom_paths]
+                logger.warning(
+                    "CodeQL analysis with custom queries failed; retrying standard suite only. "
+                    f"Custom queries: {escape(', '.join(custom_paths))}. "
+                    f"Stderr: {escape(stderr[:500] if stderr else 'None')}"
+                )
+                returncode, stdout, stderr = await self.run_command(retry_cmd)
+                cmd = retry_cmd
 
             if returncode != 0:
                 # Build error context
@@ -2256,7 +2291,14 @@ class CodeQLEngine(BaseEngine):
         pack_dir = pack_base / pack_name.replace("/", "/")
         if pack_dir.exists():
             # Look for versioned directory - prefer the newest installed version
-            versions = sorted(pack_dir.glob("*/"), reverse=True)
+            # (numeric compare: string sort would rank "1.9.0" above "1.10.0")
+            def _version_key(p: Path):
+                parts = []
+                for seg in p.name.replace("-", ".").split("."):
+                    parts.append((0, int(seg)) if seg.isdigit() else (1, seg))
+                return parts
+
+            versions = sorted(pack_dir.glob("*/"), key=_version_key, reverse=True)
             if versions:
                 pack_version_dir = versions[0]
                 # First, try to find the query suite file in codeql-suites directory
@@ -2294,6 +2336,11 @@ class CodeQLEngine(BaseEngine):
         for run in runs:
             tool = run.get("tool", {}).get("driver", {})
             tool_name = tool.get("name", "CodeQL")
+            descriptors = {
+                rule["id"]: rule for component in [tool, *run.get("tool", {}).get("extensions", [])]
+                for rule in component.get("rules", []) if isinstance(rule, dict) and rule.get("id")
+            }
+            tool_version = tool.get("semanticVersion") or tool.get("version") or ""
 
             results = run.get("results", [])
 
@@ -2304,6 +2351,36 @@ class CodeQLEngine(BaseEngine):
                     source_path=source_path,
                 )
                 if finding:
+                    finding.metadata["evidence_schema_version"] = EVIDENCE_SCHEMA_VERSION
+                    finding.metadata["flow_evidence"] = []
+                    descriptor = descriptors.get(finding.rule_id, {})
+                    properties = descriptor.get("properties", {})
+                    kind = properties.get("kind") or descriptor.get("kind")
+                    # Some official SARIF omits query kind. In that case only
+                    # explicitly allowlisted security taint rules are eligible.
+                    known_taint = finding.rule_id in FLOW_RULE_CWES and (
+                        kind == "path-problem" or (kind is None and "security" in properties.get("tags", []))
+                    )
+                    if str(tool_name).lower() == "codeql" and known_taint:
+                        for thread_path in finding.metadata.get("flow_paths", []):
+                            normalized = []
+                            try:
+                                for point in thread_path:
+                                    parsed = urlparse(point["file"])
+                                    if parsed.scheme not in ("", "file") or parsed.netloc:
+                                        raise ValueError("Unsupported evidence URI")
+                                    name = unquote(parsed.path)
+                                    absolute = Path(name)
+                                    if absolute.is_absolute():
+                                        name = absolute.resolve().relative_to(source_path.resolve()).as_posix()
+                                    normalized.append({"file": name, "line": point["line"]})
+                            except (KeyError, TypeError, ValueError, OSError):
+                                continue
+                            record = build_codeql_flow_evidence(normalized, finding.rule_id, tool_version, source_path)
+                            if record is not None and record["sink"] == {"file": finding.location.file, "line": finding.location.line}:
+                                finding.metadata["flow_evidence"].append(record)
+                    if not finding.metadata["flow_evidence"]:
+                        finding.metadata["flow_limitations"] = ["no_validated_supported_taint_path"]
                     findings.append(finding)
 
         return findings
@@ -2350,12 +2427,19 @@ class CodeQLEngine(BaseEngine):
             if not file_path:
                 return None
 
-            # Make path relative to source if needed
-            if file_path.startswith("/"):
+            # Normalize the finding sink exactly as flow-thread URIs are
+            # normalized, before matching a qualified record to this location.
+            parsed = urlparse(file_path)
+            if parsed.scheme not in ("", "file") or parsed.netloc or parsed.query or parsed.fragment:
+                return None  # Remote authorities are never local source evidence.
+            file_path = unquote(parsed.path)
+            if not file_path:
+                return None
+            if Path(file_path).is_absolute():
                 try:
-                    file_path = str(Path(file_path).relative_to(source_path))
+                    file_path = Path(file_path).resolve().relative_to(source_path.resolve()).as_posix()
                 except ValueError:
-                    pass
+                    pass  # Preserve an external alert; it cannot match local proof.
 
             location = CodeLocation(
                 file=file_path,
@@ -2404,26 +2488,27 @@ class CodeQLEngine(BaseEngine):
             # round_four._extract_codeql_dataflow_dict could never see
             # has_source=True — the CODEQL confirming-evidence dimension of
             # the multi-dim scorer was dead even with CodeQL installed.
-            path_locations: list[dict[str, Any]] = []
+            # Preserve independent threads; two single-location threads are
+            # not a source->sink flow. Legacy display picks ONE thread only.
+            flow_paths: list[list[dict[str, Any]]] = []
             for flow in result.get("codeFlows", []) or []:
                 for thread_flow in flow.get("threadFlows", []) or []:
+                    thread_path = []
                     for loc in thread_flow.get("locations", []) or []:
                         loc_obj = loc.get("location") or {}
                         phys = loc_obj.get("physicalLocation") or {}
                         region = phys.get("region") or {}
                         art = phys.get("artifactLocation") or {}
-                        if art.get("uri"):
-                            path_locations.append(
-                                {
-                                    "file": art.get("uri"),
-                                    "line": region.get("startLine"),
-                                    "message": (
-                                        loc_obj.get("message", {}).get("text", "")
-                                    ),
-                                }
-                            )
+                        thread_path.append({
+                            "file": art.get("uri"), "line": region.get("startLine"),
+                            "message": loc_obj.get("message", {}).get("text", ""),
+                        })
+                    if thread_path:
+                        flow_paths.append(thread_path)
+            path_locations = next((p for p in flow_paths if len(p) >= 2), flow_paths[0] if flow_paths else [])
             has_dataflow = len(path_locations) >= 2
-            # First thread-flow location is the taint source; last is the sink.
+            # This is a legacy TOOL HINT; only the normalized adapter above
+            # may validate semantics, locations, rule and source snapshot.
             sources = [path_locations[0]] if has_dataflow else []
 
             # Build finding
@@ -2447,6 +2532,8 @@ class CodeQLEngine(BaseEngine):
                     "has_dataflow": has_dataflow,
                     "sources": sources,
                     "path": path_locations,
+                    "flow_paths": flow_paths,
+                    "verification_status": "unverified",
                 },
             )
 
